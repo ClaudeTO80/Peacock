@@ -1,6 +1,12 @@
 /**
  * @file EventLog.cpp
- * @brief Implementation of the persistent event log.
+ * @brief Implementation of peacock::EventLog.
+ *
+ * @details
+ * The file format, durability rules and sequence-number guarantees are described in the
+ * class documentation of peacock::EventLog (see `include/Peacock/EventLog.hpp`).
+ *
+ * @see include/Peacock/EventLog.hpp
  */
 #include "Peacock/EventLog.hpp"
 
@@ -15,12 +21,20 @@ namespace peacock {
 
 namespace {
 
+/// Prefix of the state line written at the top of the file by rewrite().
 constexpr std::string_view kStatePrefix = "#state ";
 
 /**
  * @brief Escapes a payload so that it fits on one line.
+ *
+ * @details
+ * Backslash becomes `\\`, LF becomes `\n` and CR becomes `\r`. Every other byte is copied
+ * unchanged. The result is reversed by unescape().
+ *
  * @param in Raw payload.
- * @return Escaped payload.
+ * @return The escaped payload, containing no LF or CR bytes.
+ *
+ * @see unescape
  */
 std::string escape(const std::string& in) {
     std::string out;
@@ -38,8 +52,15 @@ std::string escape(const std::string& in) {
 
 /**
  * @brief Reverses escape().
- * @param in Escaped payload.
- * @return Raw payload, or an error if an escape sequence is invalid.
+ *
+ * @details
+ * Rejects a dangling backslash at the end of the input and any escape sequence other than
+ * `\\`, `\n` or `\r`.
+ *
+ * @param in Escaped payload, as read from one line of the file.
+ * @return The raw payload, or an EventLogError with code CorruptRecord.
+ *
+ * @see escape
  */
 std::expected<std::string, EventLogError> unescape(const std::string& in) {
     std::string out;
@@ -64,9 +85,16 @@ std::expected<std::string, EventLogError> unescape(const std::string& in) {
 }
 
 /**
- * @brief Parses an unsigned integer that must span the whole string.
+ * @brief Parses an unsigned 64-bit decimal integer that spans the whole input.
+ *
+ * @details
+ * Uses std::from_chars, so no locale or leading sign is accepted. Trailing characters make
+ * the parse fail.
+ *
  * @param text Text to parse.
- * @return The value, or an error.
+ * @return The value, or an EventLogError with code CorruptRecord.
+ *
+ * @see https://en.cppreference.com/w/cpp/utility/from_chars
  */
 std::expected<std::uint64_t, EventLogError> parseU64(std::string_view text) {
     std::uint64_t value = 0;
@@ -79,12 +107,21 @@ std::expected<std::uint64_t, EventLogError> parseU64(std::string_view text) {
 }
 
 /**
- * @brief Writes the state line and the given records to @p path atomically.
+ * @brief Atomically replaces the log file with a state line and the given records.
+ *
+ * @details
+ * Writes the new content to `<path>.tmp`, closes it, then renames it over @p path.
+ * `std::filesystem::rename` replaces the destination atomically on POSIX file systems, so a
+ * crash leaves either the previous or the new file. On Windows the replacement is not
+ * guaranteed to be atomic; see TODO.md.
+ *
  * @param path Destination file.
- * @param lastSeq Highest sequence number ever assigned.
- * @param ackedSeq Highest acknowledged sequence number.
- * @param records Records to keep.
- * @return Success, or an I/O error.
+ * @param lastSeq Highest sequence number ever assigned, written to the state line.
+ * @param ackedSeq Highest acknowledged sequence number, written to the state line.
+ * @param records Records to keep, in sequence order.
+ * @return Success, or an EventLogError with code IoError.
+ *
+ * @see https://en.cppreference.com/w/cpp/filesystem/rename
  */
 std::expected<void, EventLogError> rewrite(const std::filesystem::path& path, std::uint64_t lastSeq,
                                            std::uint64_t ackedSeq,
@@ -119,6 +156,12 @@ EventLog::EventLog(std::filesystem::path path, std::vector<EventRecord> records,
                    std::uint64_t lastSeq, std::uint64_t ackedSeq)
     : path_(std::move(path)), pending_(std::move(records)), lastSeq_(lastSeq), ackedSeq_(ackedSeq) {}
 
+/**
+ * @details
+ * The state line, if present, must be the first line. It is parsed before any record, and
+ * `lastSeq` is the maximum of the state line and every record sequence number, so a file
+ * that lost its state line still never reuses a number.
+ */
 std::expected<EventLog, EventLogError> EventLog::open(const std::filesystem::path& path) {
     std::uint64_t lastSeq = 0;
     std::uint64_t ackedSeq = 0;
@@ -172,6 +215,11 @@ std::expected<EventLog, EventLogError> EventLog::open(const std::filesystem::pat
     return EventLog(path, std::move(records), lastSeq, ackedSeq);
 }
 
+/**
+ * @details
+ * The record is written with `std::ios::app` and flushed. The in-memory state is updated only
+ * after the write succeeds, so a failed append leaves no phantom pending record.
+ */
 std::expected<std::uint64_t, EventLogError> EventLog::append(const std::string& payload) {
     const std::uint64_t seq = lastSeq_ + 1;
     {
@@ -190,6 +238,12 @@ std::expected<std::uint64_t, EventLogError> EventLog::append(const std::string& 
     return seq;
 }
 
+/**
+ * @details
+ * The kept records are computed first and written with rewrite(). Only when the rewrite
+ * succeeds are `pending_` and `ackedSeq_` replaced, so the in-memory state always matches the
+ * file.
+ */
 std::expected<void, EventLogError> EventLog::ack(std::uint64_t seq) {
     if (seq > lastSeq_) {
         return std::unexpected(EventLogError{EventLogErrorCode::UnknownSeq, "ack beyond last appended seq"});

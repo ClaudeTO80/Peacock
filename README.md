@@ -1,43 +1,37 @@
 # Peacock
 
-Dispatcher centrale per l'esecuzione di run su più macchine di lavoro, scritto in C++23.
+Peacock is a central dispatcher that runs jobs on several worker machines, written in C++23 on top of the TK4CPP framework.
 
-**Versione:** 0.1.0 (prototipo iniziale)
+**Version:** 0.1.0 (initial prototype)
 
-## Stato attuale
+## Status
 
-Il progetto è nella prima fase. Il dispatcher e l'agente non sono ancora implementati.
-Questa versione contiene solo il primo componente del design:
+The project is in its first phase. The dispatcher is not implemented yet. This version contains the first components of the design, plus the agent skeleton:
 
-- `peacock::EventLog` — log di eventi persistente, append-only, con numeri di sequenza
-  `seq` e acknowledgement. Un evento viene rimosso dal file solo dopo l'ack del
-  dispatcher, così un evento non si perde dopo un crash o una caduta di rete.
-- `peacock_agent` — agente minimale con l'endpoint `GET /health`, che risponde
-  `{"state":"UP","version":"0.1.0"}`. Ascolta solo su `127.0.0.1`. Non ha ancora TLS,
-  JWT, `startRun` né invio di eventi.
+- `peacock::EventLog`: a persistent, append-only event log with sequence numbers `seq` and acknowledgements. An event is removed from the file only after the dispatcher acknowledges it, so it is not lost after a crash or a network failure. See `include/Peacock/EventLog.hpp`.
+- `peacock_agent`: an agent that serves `GET /health` over HTTPS and answers `{"state":"UP","version":"0.1.0"}`, with the JSON built by `TK4CPP::JSON`. TLS is mandatory: the agent requires `--cert` and `--key` and does not listen in plain HTTP. It listens only on `127.0.0.1`. It does not yet have JWT authentication, `startRun`, or event sending.
 
-Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.
+The full design is in [`docs/design-decisions.md`](docs/design-decisions.md). The evaluation of a shared `Crypto` module for TK4CPP is in [`docs/crypto-module-evaluation.md`](docs/crypto-module-evaluation.md).
 
-## Dipendenze
+## Dependencies
 
-- Compilatore con supporto C++23 e `std::expected` (verificato con GCC 13.3).
-- CMake ≥ 3.23.
-- Ninja (consigliato).
-- [cpp-httplib](https://github.com/yhirose/cpp-httplib) v0.70.0, incluso come submodule in
-  `3rdParty/cpp-httplib` e usato dall'agente.
-- [TK4CPP](https://github.com/ClaudeTO80/tk4cpp), incluso come submodule in
-  `3rdParty/tk4cpp`. **Non ancora usato dal codice di questa versione**: l'integrazione
-  con i moduli Process, JWT, JSON e Zip arriverà con i componenti successivi.
+- A compiler with C++23 support and `std::expected`. Verified with GCC 13.3.
+- CMake 3.23 or later.
+- Ninja (recommended).
+- OpenSSL 3.0 or later, required by httplib for TLS.
+- [cpp-httplib](https://github.com/yhirose/cpp-httplib) v0.70.0, included as a submodule in `3rdParty/cpp-httplib` and used by the agent with OpenSSL.
+- [TK4CPP](https://github.com/ClaudeTO80/tk4cpp), included as a submodule in `3rdParty/tk4cpp`. Only the `JSON` module is built from it, with the jsoncpp backend. Its nested submodules are needed: `git submodule update --init --recursive`.
+- Doxygen 1.9 or later, only for the `docs` target.
 
 ## Clone
 
 ```sh
 git clone --recurse-submodules https://github.com/ClaudeTO80/Peacock
-# oppure, se il clone è già avvenuto senza submodule:
+# or, if you already cloned without submodules:
 git submodule update --init --recursive
 ```
 
-## Build e test
+## Build and test
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
@@ -45,43 +39,55 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Opzioni:
+Options:
 
-| Opzione | Default | Effetto |
+| Option | Default | Effect |
 |---|---|---|
-| `PEACOCK_BUILD_TESTS` | `ON` | Compila i test unitari. |
-| `PEACOCK_BUILD_AGENT` | `ON` | Compila l'agente `peacock_agent`. |
+| `PEACOCK_BUILD_TESTS` | `ON` | Builds the unit tests. |
+| `PEACOCK_BUILD_AGENT` | `ON` | Builds the `peacock_agent` executable. |
+| `PEACOCK_BUILD_DOCS` | `OFF` | Adds the `docs` target (Doxygen HTML). Warnings are errors. |
 
-Esecuzione dell'agente:
+### Running the agent
 
 ```sh
-./build/peacock_agent 8080     # porta opzionale, default 8080
-curl http://127.0.0.1:8080/health
+# TLS is mandatory: PEM certificate and key; the port is optional (default 8443)
+./build/peacock_agent --cert cert.pem --key key.pem --port 8443
+curl --cacert cert.pem https://127.0.0.1:8443/health
 ```
 
-## Verifiche eseguite
+### Documentation
 
-| Configurazione | Risultato |
+```sh
+cmake -S . -B build -G Ninja -DPEACOCK_BUILD_DOCS=ON
+cmake --build build --target docs
+# open build/docs/html/index.html
+```
+
+## Verification
+
+| Configuration | Result |
 |---|---|
-| GCC 13.3, Debug, `-Werror`, Ninja | build OK, 0 warning; `event_log`: 37 controlli, 0 falliti |
-| GCC 13.3, Debug, AddressSanitizer + UndefinedBehaviorSanitizer | 37 controlli, 0 falliti, nessun report |
-| Agente, Debug, `-Werror`: `GET /health` | 200 con `{"state":"UP","version":"0.1.0"}`; rotta sconosciuta 404; porta 0 e porta non numerica: uscita 2 |
+| GCC 13.3, Debug, `-Werror`, Ninja | Build OK with no warnings. `event_log`: 37 checks, 0 failures. |
+| GCC 13.3, Debug, AddressSanitizer + UndefinedBehaviorSanitizer | `event_log`: 37 checks, 0 failures, no sanitizer report. |
+| Agent, Debug, `-Werror`, GCC 13.3, OpenSSL 3.0.13 | `GET /health` over HTTPS: 200 with `{"state":"UP","version":"0.1.0"}`. Plain HTTP to the TLS port: no response. Unknown path: 404. Missing certificate: exit 3. Port 0: exit 2. Second instance on the same port: exit 1 (`cannot bind`). |
+| Doxygen 1.9.8, `WARN_AS_ERROR` | Generation passes with no warnings. |
 
-Non verificato: Clang, Windows, macOS, installazione del pacchetto (`find_package`) —
-le regole di installazione non sono ancora scritte.
+Not verified: Clang, Windows, macOS, and installation of the package (`find_package`). The install rules are not written yet.
 
-## Struttura
+## Layout
 
 ```
-include/Peacock/EventLog.hpp   interfaccia pubblica
-src/EventLog.cpp               implementazione
-src/agent/main.cpp             agente (endpoint /health)
-tests/event_log_test.cpp       test unitari (harness minimale, senza dipendenze)
-docs/                          documento di design
+include/Peacock/EventLog.hpp   public interface of the event log
+src/EventLog.cpp               event log implementation
+src/agent/main.cpp             agent (HTTPS, /health endpoint)
+tests/event_log_test.cpp       unit tests (minimal harness, no dependencies)
+docs/design-decisions.md       design decisions
+docs/crypto-module-evaluation.md  evaluation of a Crypto module for TK4CPP
+docs/Doxyfile.in               Doxygen configuration template
 3rdParty/cpp-httplib           submodule, tag v0.70.0
-3rdParty/tk4cpp                submodule TK4CPP (non modificare)
+3rdParty/tk4cpp                TK4CPP submodule (do not modify)
 ```
 
-## Licenza
+## License
 
-Vedi `LICENSE`.
+See `LICENSE`.

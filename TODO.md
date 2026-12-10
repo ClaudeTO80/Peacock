@@ -1,60 +1,72 @@
 # TODO
 
-Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa versione.
+Current version: **0.1.0**. The status of each item refers to this version.
 
-## Fatto (0.1.0)
+## Done (0.1.0)
 
-- [x] Struttura CMake con versione 0.1.0 e target `peacock_core`.
-- [x] `peacock::EventLog`: append con `seq` monotono, persistenza su file, ack con compattazione atomica (file temporaneo + rename).
-- [x] Stato `#state <last> <acked>` per non riavviare `seq` dopo un ack completo.
-- [x] Escape dei payload su una sola riga.
-- [x] Test unitari: 37 controlli, passati con GCC 13.3 (Debug `-Werror`, ASan + UBSan).
-- [x] Submodule TK4CPP in `3rdParty/tk4cpp`.
-- [x] Agente `peacock_agent` con `GET /health`, build con `-Werror`.
+- [x] CMake project with version 0.1.0 and target `peacock_core`.
+- [x] `peacock::EventLog`: append with monotonic `seq`, file persistence, and atomic compaction on ack (temporary file + rename).
+- [x] State line `#state <last> <acked>`, so numbering does not restart after a full ack.
+- [x] Payload escaping so that one record fits on one line.
+- [x] Unit tests: 37 checks, passing with GCC 13.3 (Debug `-Werror`, ASan + UBSan).
+- [x] TK4CPP submodule in `3rdParty/tk4cpp`.
+- [x] HTTP library: cpp-httplib v0.70.0 as a submodule in `3rdParty/cpp-httplib`.
+- [x] `/health` endpoint returns `UP`, verified with curl (200, correct JSON).
+- [x] TLS is mandatory with OpenSSL 3.0.13: `--cert` and `--key` are required, and plain HTTP gets no response.
+- [x] JSON response built with `TK4CPP::JSON` (jsoncpp backend, nested submodules initialized).
+- [x] Port already in use: `SO_REUSEPORT` is disabled with `set_socket_options` (httplib enables it by default, which would let two agents share a port). Verified: the second instance exits with 1.
+- [x] Doxygen documentation for all sources, with `WARN_AS_ERROR`, behind the `PEACOCK_BUILD_DOCS` option.
+- [x] Documentation translated to English.
 
-## Prossimi passi (agente, prototipo Linux)
+## Next steps (agent, Linux prototype)
 
-- [x] Libreria HTTP: cpp-httplib v0.70.0 come submodule in `3rdParty/cpp-httplib`.
-- [x] Endpoint `/health` con stato `UP`, verificato con curl (200, JSON corretto).
-- [ ] Stato `DRAINING` in `/health` durante lo shutdown.
-- [ ] TLS obbligatorio (OpenSSL): oggi l'agente è solo HTTP su `127.0.0.1`.
-- [ ] Comando `startRun` idempotente sul `attemptId`, con lock di avvio `mkdir` nella cartella del tentativo.
-- [ ] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato.
-- [ ] Ricostruzione dello stato dai file dei wrapper dopo un riavvio dell'agente.
-- [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
+- [ ] `DRAINING` state in `/health` during shutdown.
+- [ ] `startRun` idempotent on `attemptId`, with a `mkdir` start lock in the attempt directory.
+- [ ] Event sending from the log to the dispatcher, with a single sender thread that reads from the last confirmed `seq`.
+- [ ] Rebuild the state from the wrapper files after an agent restart.
+- [ ] Integration tests: agent crash between append and ack, resend, no event lost or duplicated.
+- [ ] Automated tests for the HTTPS service (today it is verified manually with curl).
+- [ ] Windows: `SO_REUSEADDR` does not behave like on Linux; evaluate `SO_EXCLUSIVEADDRUSE`. Not verified.
+- [ ] Windows: `std::filesystem::rename` over an existing file is not guaranteed to be atomic; the event-log compaction needs a Windows-specific strategy (for example `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`).
 
-## Dipendenze da TK4CPP (da verificare nel codice)
+## Crypto (to decide)
 
-- [ ] Modulo `JWT`: supporta solo HS256 (da `CLAUDE.md` di TK4CPP). Verificare se esiste una denylist di `jti`. Se manca, va implementata.
-- [ ] Modulo `Process`: verificare l'implementazione di `ProcessPosix.cpp` e le estensioni P0 indicate nel documento (`identity()`, `resource_usage()`, `child_exited()`, `killed_by_request`).
-- [ ] Modulo `Zip`: confermare che usa libzip (non miniz, come riportato in una nota precedente) e testare zip64 con un file da 5 GB.
-- [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi.
+- [ ] Confirm option A (a `TK4CPP::Crypto` module with SHA-256, HMAC, HKDF, random bytes, constant-time comparison, and wipe) in `docs/crypto-module-evaluation.md`.
+- [ ] The `Crypto` placeholder in TK4CPP's `TK4CPP_KNOWN_MODULES` has no directory: create the module or remove the name.
+- [ ] After the Crypto module: make JWT delegate its primitives to it and rerun the JWT tests.
+
+## Dependencies on TK4CPP (to verify in the code)
+
+- [ ] `JWT` module: supports only HS256 (from TK4CPP's `CLAUDE.md`). Check whether a `jti` denylist exists. If not, implement it.
+- [ ] `Process` module: check the implementation of `ProcessPosix.cpp` and the P0 extensions in the design (`identity()`, `resource_usage()`, `child_exited()`, `killed_by_request`).
+- [ ] `Zip` module: confirm that it uses libzip (not miniz, as an earlier note said), and test zip64 with a 5 GB file.
+- [x] `JSON` module: used for the `/health` response, with the jsoncpp backend (default). Still to choose: backend and parsing for protocol messages.
 
 ## Dispatcher
 
-- [ ] Idempotenza sulla chiave `(agentId, seq)`.
-- [ ] Ack con gap detection.
-- [ ] Macchina a stati dei run e dei tentativi, come specifica separata prima del codice.
-- [ ] Comando dell'operatore `DECLARED_DEAD` con attore e motivazione persistiti.
-- [ ] Timeout di silenzio (valore iniziale 2 ore, da calibrare).
+- [ ] Idempotency on the key `(agentId, seq)`.
+- [ ] Ack with gap detection.
+- [ ] State machine for runs and attempts, as a separate specification before the code.
+- [ ] Operator command `DECLARED_DEAD` with actor and reason persisted.
+- [ ] Silence timeout (initial value 2 hours, to calibrate).
 
-## Trasferimento file
+## File transfer
 
-- [ ] Upload e download a chunk da 5 MB con SHA-256 per chunk e hash complessivo nel manifest.
-- [ ] Staging per `attemptId`, rinomina finale solo a file verificato.
-- [ ] Controllo zip slip all'estrazione degli archivi.
+- [ ] Upload and download in 5 MB chunks, with SHA-256 per chunk and an overall hash in the manifest.
+- [ ] Staging per `attemptId`; final rename only for a verified file.
+- [ ] Zip-slip check when extracting archives.
 
-## Decisioni aperte
+## Open decisions
 
-- [ ] Autenticazione reciproca tra dispatcher e agente: certificato TLS o segreto condiviso.
-- [ ] Gestore di licenze (FlexLM, RLM, Sentinel) e punto del checkout.
-- [ ] Shell dei comandi remoti su Windows: PowerShell o `cmd`.
-- [ ] Rapporto con JobRunner: sostituto, livello superiore o progetto separato.
+- [ ] Mutual authentication between dispatcher and agent: TLS certificate or shared secret.
+- [ ] License manager (FlexLM, RLM, Sentinel) and where checkout happens.
+- [ ] Remote command shell on Windows: PowerShell or `cmd`.
+- [ ] Relationship with JobRunner: replacement, higher-level layer, or separate project.
 
-## Qualità e rilascio
+## Quality and release
 
-- [ ] Build con Clang 18 e con `libc++` (non verificato).
-- [ ] Build su Windows (non verificato).
-- [ ] Regole di installazione e `PeacockConfig.cmake` con `find_package(Peacock)`.
-- [ ] Test con GoogleTest, se si decide di adottarlo al posto dell'harness minimale.
-- [ ] Benchmark dei trasferimenti secondo gli scenari del documento di design.
+- [ ] Build with Clang 18 and with `libc++` (not verified).
+- [ ] Build on Windows (not verified).
+- [ ] Install rules and `PeacockConfig.cmake` with `find_package(Peacock)`.
+- [ ] GoogleTest tests, if we decide to adopt it instead of the minimal harness.
+- [ ] Transfer benchmarks following the scenarios in the design document.

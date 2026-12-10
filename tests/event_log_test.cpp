@@ -1,6 +1,17 @@
 /**
  * @file event_log_test.cpp
- * @brief Unit tests for peacock::EventLog. Uses a minimal harness, no external test framework.
+ * @brief Unit tests for peacock::EventLog.
+ *
+ * @details
+ * Uses a minimal check macro instead of an external framework, so the test has no dependencies
+ * beyond the standard library. Each test writes its files under the system temporary directory,
+ * in `peacock_event_log_tests/`, and removes any leftovers before starting.
+ *
+ * The executable prints the number of checks and failures, and returns non-zero on any failure.
+ * It is registered with CTest as `event_log` (see `CMakeLists.txt`).
+ *
+ * @see include/Peacock/EventLog.hpp
+ * @see https://en.cppreference.com/w/cpp/filesystem/temp_directory_path
  */
 #include "Peacock/EventLog.hpp"
 
@@ -13,9 +24,21 @@
 
 namespace {
 
-int g_failures = 0;
+/// Number of CHECK evaluations performed so far.
 int g_checks = 0;
 
+/// Number of CHECK evaluations that failed.
+int g_failures = 0;
+
+/**
+ * @def CHECK(cond)
+ * @brief Evaluates @p cond, counts the check and reports the source line on failure.
+ *
+ * @details
+ * Execution continues after a failed check, so one run reports every failure.
+ *
+ * @param cond Boolean expression to verify.
+ */
 #define CHECK(cond)                                                              \
     do {                                                                         \
         ++g_checks;                                                              \
@@ -25,6 +48,16 @@ int g_checks = 0;
         }                                                                        \
     } while (0)
 
+/**
+ * @brief Returns a clean path for a test log file.
+ *
+ * @details
+ * Creates the test directory if needed and removes the file and its `.tmp` companion, so that
+ * every test starts from an empty log.
+ *
+ * @param name File name inside the test directory.
+ * @return Absolute path to the file, which does not exist yet.
+ */
 std::filesystem::path freshPath(const char* name) {
     auto dir = std::filesystem::temp_directory_path() / "peacock_event_log_tests";
     std::filesystem::create_directories(dir);
@@ -34,11 +67,22 @@ std::filesystem::path freshPath(const char* name) {
     return p;
 }
 
+/**
+ * @brief Reads a whole file as bytes.
+ *
+ * @param p File to read.
+ * @return File content, or an empty string if the file cannot be opened.
+ */
 std::string readAll(const std::filesystem::path& p) {
     std::ifstream in(p, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(in), {});
 }
 
+/**
+ * @brief Checks that sequence numbers start at 1 and increase by one.
+ *
+ * @see peacock::EventLog::append
+ */
 void testAppendAssignsMonotonicSeq() {
     auto log = peacock::EventLog::open(freshPath("append.log"));
     CHECK(log.has_value());
@@ -50,6 +94,11 @@ void testAppendAssignsMonotonicSeq() {
     CHECK(log->pending().size() == 2);
 }
 
+/**
+ * @brief Checks that pending records and the sequence counter survive a reopen.
+ *
+ * @see peacock::EventLog::open
+ */
 void testReopenKeepsPendingAndSeq() {
     auto path = freshPath("reopen.log");
     {
@@ -67,6 +116,14 @@ void testReopenKeepsPendingAndSeq() {
     CHECK(c.has_value() && *c == 3);
 }
 
+/**
+ * @brief Checks that ack() removes acknowledged records from memory and from the file.
+ *
+ * @details
+ * Also checks that the temporary file used by the atomic rewrite is gone afterwards.
+ *
+ * @see peacock::EventLog::ack
+ */
 void testAckRemovesAndCompacts() {
     auto path = freshPath("ack.log");
     auto log = peacock::EventLog::open(path);
@@ -84,6 +141,11 @@ void testAckRemovesAndCompacts() {
     CHECK(text.find("e4") != std::string::npos);
 }
 
+/**
+ * @brief Checks that acknowledging twice is harmless and acknowledging a future number fails.
+ *
+ * @see peacock::EventLog::ack
+ */
 void testAckIsIdempotentAndRejectsFuture() {
     auto log = peacock::EventLog::open(freshPath("ack_edge.log"));
     CHECK(log.has_value());
@@ -96,6 +158,15 @@ void testAckIsIdempotentAndRejectsFuture() {
     CHECK(!bad.has_value() && bad.error().code == peacock::EventLogErrorCode::UnknownSeq);
 }
 
+/**
+ * @brief Checks that sequence numbers are not reused after every record is acknowledged.
+ *
+ * @details
+ * Without the state line, a log with no pending records would restart numbering at 1 after a
+ * reopen. This test fails if that happens.
+ *
+ * @see peacock::EventLog::open
+ */
 void testSeqSurvivesFullAckAndReopen() {
     auto path = freshPath("full_ack.log");
     {
@@ -113,6 +184,11 @@ void testSeqSurvivesFullAckAndReopen() {
     CHECK(next.has_value() && *next == 3);
 }
 
+/**
+ * @brief Checks that payloads with LF, CR and backslash round-trip through the file.
+ *
+ * @see peacock::EventLog::append
+ */
 void testPayloadEscaping() {
     auto path = freshPath("escape.log");
     const std::string tricky = "line1\nline2\r\\end\\n";
@@ -127,6 +203,11 @@ void testPayloadEscaping() {
     CHECK(log->pending().front().payload == tricky);
 }
 
+/**
+ * @brief Checks that a line without a tab separator is rejected as CorruptRecord.
+ *
+ * @see peacock::EventLog::open
+ */
 void testCorruptFileIsRejected() {
     auto path = freshPath("corrupt.log");
     {
@@ -140,6 +221,11 @@ void testCorruptFileIsRejected() {
 
 }  // namespace
 
+/**
+ * @brief Runs every EventLog test and reports the totals.
+ *
+ * @return 0 if every check passed, 1 otherwise.
+ */
 int main() {
     testAppendAssignsMonotonicSeq();
     testReopenKeepsPendingAndSeq();
