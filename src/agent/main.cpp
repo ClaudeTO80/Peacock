@@ -5,7 +5,8 @@
  * Serves the liveness endpoint `GET /health` over TLS, which the dispatcher
  * polls to decide whether this machine is reachable, and `POST
  * /runs/{attemptId}/start`, which admits a run idempotently (launching the
- * process is not implemented yet). TLS is mandatory: the agent refuses to
+ * process is not implemented yet). A background monitor keeps run states in
+ * line with the wrapper files while the agent runs. TLS is mandatory: the agent refuses to
  * start without a certificate and private key. On SIGINT or
  * SIGTERM the agent enters the `DRAINING` state: it keeps answering `/health`
  * with that state for a short grace window, so the dispatcher can see the
@@ -45,6 +46,9 @@ volatile std::sig_atomic_t g_shutdownRequested = 0;
 /// Set by the main thread once shutdown has been requested.
 std::atomic<bool> g_draining{false};
 
+/// Set by the main thread after the listener has stopped, to end the state monitor.
+std::atomic<bool> g_monitorStop{false};
+
 /**
  * @brief Command-line settings of the agent.
  */
@@ -54,6 +58,7 @@ struct Options {
     std::string keyPath;       ///< PEM private key; required.
     std::string runsDir = "peacock-runs";  ///< Root of the per-attempt run registry.
     long orphanTimeoutSeconds = 60;        ///< Age after which a stateless start lock is ORPHANED_START.
+    long pollMilliseconds = 1000;          ///< Interval of the background state monitor.
 };
 
 /**
@@ -89,7 +94,8 @@ bool parseArgs(int argc, char** argv, Options& out) {
     bool portSeen = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--cert" || arg == "--key" || arg == "--runs-dir" || arg == "--orphan-timeout") {
+        if (arg == "--cert" || arg == "--key" || arg == "--runs-dir" || arg == "--orphan-timeout" ||
+            arg == "--poll-ms") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -102,11 +108,18 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.runsDir = value;
             } else {
                 char* end = nullptr;
-                const long seconds = std::strtol(value.c_str(), &end, 10);
-                if (end == value.c_str() || *end != '\0' || seconds < 0) {
+                const long number = std::strtol(value.c_str(), &end, 10);
+                if (end == value.c_str() || *end != '\0' || number < 0) {
                     return false;
                 }
-                out.orphanTimeoutSeconds = seconds;
+                if (arg == "--orphan-timeout") {
+                    out.orphanTimeoutSeconds = number;
+                } else {
+                    if (number == 0) {
+                        return false;  // a zero interval would spin the monitor
+                    }
+                    out.pollMilliseconds = number;
+                }
             }
         } else if (!portSeen) {
             out.port = parsePort(argv[i]);
@@ -166,7 +179,7 @@ int main(int argc, char** argv) {
     if (!parseArgs(argc, argv, options)) {
         std::fprintf(stderr,
                      "usage: %s [port] --cert CERT.pem --key KEY.pem [--runs-dir DIR] "
-                     "[--orphan-timeout SECONDS] (TLS is required)\n",
+                     "[--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] (TLS is required)\n",
                      argv[0]);
         return 2;
     }
@@ -258,6 +271,25 @@ int main(int argc, char** argv) {
 
     std::thread serving([&server] { server.listen_after_bind(); });
 
+    // Real-time state: recompute non-final attempts from their wrapper files. This
+    // thread is the only writer of states after startup; the HTTP handlers only read
+    // them and create new attempts.
+    std::thread monitor([&registry, &options] {
+        while (!g_monitorStop.load()) {
+            const auto report = peacock::reconcileRuns(registry, peacock::linuxProcessStartTime);
+            if (!report) {
+                std::fprintf(stderr, "state monitor: %s\n", report.error().message.c_str());
+            } else if (report->updated > 0) {
+                std::printf("state monitor: %zu attempt(s) updated\n", report->updated);
+                std::fflush(stdout);
+            }
+            for (long waited = 0; waited < options.pollMilliseconds && !g_monitorStop.load();
+                 waited += 50) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+    });
+
     while (g_shutdownRequested == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -270,5 +302,7 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(kDrainGrace);
     server.stop();
     serving.join();
+    g_monitorStop = true;
+    monitor.join();
     return 0;
 }

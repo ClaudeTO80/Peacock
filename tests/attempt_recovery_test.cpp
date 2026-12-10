@@ -211,6 +211,27 @@ void testReconcileUpdatesEachAttemptFromItsWrapperFiles() {
     CHECK(storedState(registry, "att-stateless") == "RUNNING");
 }
 
+void testRepeatedReconcileFollowsTheRunToItsEnd() {
+    // The monitor calls reconcileRuns repeatedly: RUNNING must become TERMINATED once exitcode appears.
+    auto root = std::filesystem::temp_directory_path() / "peacock_attempt_recovery_tests" / "follow";
+    std::filesystem::remove_all(root);
+    peacock::RunRegistry registry(root, std::chrono::seconds(3600));
+    CHECK(registry.start("att-follow").has_value());
+    writeFile(root / "att-follow" / "identity", "v1 4242 555\n");
+
+    auto first = peacock::reconcileRuns(registry, liveProcess(555));
+    CHECK(first.has_value() && first->updated == 1);
+    CHECK(storedState(registry, "att-follow") == "RUNNING");
+
+    auto idle = peacock::reconcileRuns(registry, liveProcess(555));
+    CHECK(idle.has_value() && idle->updated == 0);  // nothing changed, nothing written
+
+    writeFile(root / "att-follow" / "exitcode", "v1 0 EXITED\n");
+    auto last = peacock::reconcileRuns(registry, liveProcess(555));
+    CHECK(last.has_value() && last->updated == 1);
+    CHECK(storedState(registry, "att-follow") == "TERMINATED");
+}
+
 void testReconcileTurnsDeadProcessIntoNotConfirmed() {
     auto root = std::filesystem::temp_directory_path() / "peacock_attempt_recovery_tests" / "reconcile_dead";
     std::filesystem::remove_all(root);
@@ -277,6 +298,7 @@ int main() {
     testCorruptIdentityIsCorrupt();
     testStateNames();
     testReconcileUpdatesEachAttemptFromItsWrapperFiles();
+    testRepeatedReconcileFollowsTheRunToItsEnd();
     testReconcileTurnsDeadProcessIntoNotConfirmed();
 #ifdef __linux__
     testRealProbeSeesOwnProcessAsRunning();

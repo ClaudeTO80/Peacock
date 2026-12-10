@@ -21,7 +21,8 @@ Questa versione contiene solo il primo componente del design:
 
 - `peacock::recoverAttempt` e `reconcileRuns` — ricostruiscono lo stato dei tentativi dai file del
   wrapper (`identity`, `exitcode`), secondo `docs/Peacock-wrapper-formato-file.md`. All'avvio
-  l'agente riscrive lo stato in `RUNNING`, `TERMINATED`, `NOT_CONFIRMED` o `CORRUPT`.
+  l'agente riscrive lo stato in `RUNNING`, `TERMINATED`, `NOT_CONFIRMED` o `CORRUPT`, e un
+  thread monitor lo aggiorna ogni `--poll-ms` (default 1000) mentre l'agente è in esecuzione.
 
 Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.
 
@@ -72,9 +73,9 @@ curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/start   # 202 l
 
 | Configurazione | Risultato |
 |---|---|
-| GCC 13.3, Debug, `-Werror`, Ninja | build OK, 0 warning; `event_log`: 37 controlli, 0 falliti; `run_registry`: 46 controlli, 0 falliti; `attempt_recovery`: 57 controlli, 0 falliti |
-| GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 57; tutti 0 falliti, nessun report |
-| GCC 13.3, ThreadSanitizer | `run_registry` (incluso test di 16 start concorrenti sullo stesso `attemptId`): 46 controlli, 0 falliti |
+| GCC 13.3, Debug, `-Werror`, Ninja | build OK, 0 warning; `event_log`: 37 controlli, 0 falliti; `run_registry`: 46 controlli, 0 falliti; `attempt_recovery`: 63 controlli, 0 falliti |
+| GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; tutti 0 falliti, nessun report |
+| GCC 13.3, ThreadSanitizer | `run_registry` (incluso test di 16 start concorrenti sullo stesso `attemptId`): 46 controlli, 0 falliti; agente con monitor di stato: 0 segnalazioni |
 | Agente, Debug, `-Werror`, HTTPS | `GET /health` 200 `UP`, poi `DRAINING` dopo SIGTERM e uscita 0; rotta sconosciuta 404; HTTP in chiaro senza risposta; `POST /runs/{attemptId}/start` 202, poi 200, 409 su lock senza stato, 400 su id non valido; 20 start concorrenti: una sola 202; porta occupata: uscita 1; argomenti non validi o certificato mancante: uscita 2 |
 
 Non verificato: Clang, Windows, macOS, installazione del pacchetto (`find_package`) —
