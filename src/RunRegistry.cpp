@@ -148,6 +148,26 @@ std::expected<StartResult, RunRegistryError> RunRegistry::start(std::string_view
     return StartResult{StartOutcome::InProgress, {}};
 }
 
+std::expected<void, RunRegistryError> RunRegistry::setState(std::string_view attemptId,
+                                                           std::string_view state) {
+    if (!isValidAttemptId(attemptId)) {
+        return std::unexpected(RunRegistryError{
+            RunRegistryErrorCode::InvalidAttemptId,
+            "attemptId must be 1 to 64 characters from [A-Za-z0-9_-]"});
+    }
+    const std::filesystem::path attemptDir = root_ / std::string(attemptId);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(attemptDir, ec)) {
+        return std::unexpected(RunRegistryError{
+            RunRegistryErrorCode::IoError, "attempt does not exist"});
+    }
+    if (!writeAtomically(attemptDir / kStateFile, std::string(state))) {
+        return std::unexpected(RunRegistryError{
+            RunRegistryErrorCode::IoError, "cannot write attempt state"});
+    }
+    return {};
+}
+
 std::expected<std::vector<RunSummary>, RunRegistryError> RunRegistry::list() const {
     std::vector<RunSummary> runs;
     std::error_code ec;

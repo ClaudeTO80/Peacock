@@ -148,6 +148,25 @@ void testListReportsEveryAttemptWithItsState() {
     }
 }
 
+void testSetStateReplacesStoredState() {
+    peacock::RunRegistry registry(freshRoot("set_state"), kNeverOrphaned);
+    CHECK(registry.start("att-1").has_value());
+    auto written = registry.setState("att-1", "RUNNING");
+    CHECK(written.has_value());
+    auto again = registry.start("att-1");
+    CHECK(again.has_value() && again->outcome == peacock::StartOutcome::Existing);
+    CHECK(again.has_value() && again->state == "RUNNING");
+}
+
+void testSetStateRejectsUnknownAttemptAndInvalidId() {
+    peacock::RunRegistry registry(freshRoot("set_state_errors"), kNeverOrphaned);
+    auto missing = registry.setState("never-started", "RUNNING");
+    CHECK(!missing.has_value() && missing.error().code == peacock::RunRegistryErrorCode::IoError);
+    auto invalid = registry.setState("../escape", "RUNNING");
+    CHECK(!invalid.has_value() &&
+          invalid.error().code == peacock::RunRegistryErrorCode::InvalidAttemptId);
+}
+
 void testListOfMissingRootIsEmpty() {
     auto root = freshRoot("list_missing_root") / "never-created";
     peacock::RunRegistry registry(root, kNeverOrphaned);
@@ -201,6 +220,8 @@ int main() {
     testFreshLockWithoutStateIsInProgress();
     testOldLockWithoutStateIsOrphanedAndNeverReplaced();
     testListReportsEveryAttemptWithItsState();
+    testSetStateReplacesStoredState();
+    testSetStateRejectsUnknownAttemptAndInvalidId();
     testListOfMissingRootIsEmpty();
     testRootUnderFileIsIoError();
     testConcurrentStartAdmitsExactlyOne();

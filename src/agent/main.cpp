@@ -14,6 +14,7 @@
  */
 #include <httplib.h>
 
+#include "Peacock/AttemptRecovery.hpp"
 #include "Peacock/RunRegistry.hpp"
 
 #include <atomic>
@@ -192,6 +193,17 @@ int main(int argc, char** argv) {
     // Idempotent per attemptId: a repeated request never starts a second run.
     peacock::RunRegistry registry(
         options.runsDir, std::chrono::seconds(options.orphanTimeoutSeconds));
+
+    // The agent does not trust its memory after a restart: states are rebuilt from the
+    // wrapper files before any request is served.
+    const auto reconciled = peacock::reconcileRuns(registry, peacock::linuxProcessStartTime);
+    if (!reconciled) {
+        std::fprintf(stderr, "cannot reconcile runs in %s: %s\n",
+                     options.runsDir.c_str(), reconciled.error().message.c_str());
+        return 1;
+    }
+    std::printf("reconciled %zu attempt(s), %zu updated\n", reconciled->examined,
+                reconciled->updated);
     server.Get("/runs", [&registry](const httplib::Request&, httplib::Response& res) {
         const auto runs = registry.list();
         if (!runs) {

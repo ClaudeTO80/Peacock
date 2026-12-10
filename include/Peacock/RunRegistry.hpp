@@ -103,6 +103,22 @@ public:
     std::expected<std::vector<RunSummary>, RunRegistryError> list() const;
 
     /**
+     * @brief Replaces the stored state of an existing attempt.
+     *
+     * Used by startup reconciliation. The write is atomic, so a reader never sees a partial state.
+     * @param attemptId Identifier of an attempt that has a directory under the root.
+     * @param state New state text.
+     * @return Nothing on success, or an error if the identifier is invalid or the attempt does not exist.
+     */
+    std::expected<void, RunRegistryError> setState(std::string_view attemptId, std::string_view state);
+
+    /**
+     * @brief Directory that holds one subdirectory per attempt.
+     * @return The registry root.
+     */
+    const std::filesystem::path& root() const { return root_; }
+
+    /**
      * @brief Checks that an attempt identifier is safe to use as a directory name.
      * @param attemptId Candidate identifier.
      * @return true if the identifier has 1 to 64 characters from `[A-Za-z0-9_-]`.

@@ -21,6 +21,9 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
+
+#include "Peacock/RunRegistry.hpp"
 
 namespace peacock {
 
@@ -111,6 +114,36 @@ std::expected<ExitRecord, std::string> parseExitCode(const std::string& text);
  * @return The recovered state.
  */
 Recovery recoverAttempt(const std::filesystem::path& attemptDir, const ProcessProbe& probe);
+
+/**
+ * @brief Stored state name for a recovery outcome.
+ * @param outcome Recovery outcome.
+ * @return `RUNNING`, `TERMINATED`, `NOT_CONFIRMED` or `CORRUPT`; empty for NotStarted,
+ *         which leaves the stored state unchanged.
+ */
+std::string_view stateName(RecoveryOutcome outcome);
+
+/**
+ * @brief Summary of one reconciliation pass.
+ */
+struct ReconcileReport {
+    std::size_t examined{0};  ///< Attempts read from the registry.
+    std::size_t updated{0};   ///< Attempts whose stored state was changed.
+};
+
+/**
+ * @brief Brings the stored state of every attempt in line with its wrapper files.
+ *
+ * Run at agent startup, before the server accepts requests. A TERMINATED
+ * attempt is final and is never rewritten. Other attempts are recomputed.
+ * An attempt with no wrapper files is left unchanged.
+ *
+ * @param registry Registry whose attempts are reconciled.
+ * @param probe Liveness check for process identities.
+ * @return The report, or the registry error if it cannot be read or written.
+ */
+std::expected<ReconcileReport, RunRegistryError> reconcileRuns(RunRegistry& registry,
+                                                               const ProcessProbe& probe);
 
 }  // namespace peacock
 

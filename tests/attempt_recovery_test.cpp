@@ -4,6 +4,7 @@
  */
 #include "Peacock/AttemptRecovery.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -149,6 +150,79 @@ void testCorruptIdentityIsCorrupt() {
     CHECK(!r.detail.empty());
 }
 
+void testStateNames() {
+    CHECK(peacock::stateName(RecoveryOutcome::Running) == "RUNNING");
+    CHECK(peacock::stateName(RecoveryOutcome::Terminated) == "TERMINATED");
+    CHECK(peacock::stateName(RecoveryOutcome::NotConfirmed) == "NOT_CONFIRMED");
+    CHECK(peacock::stateName(RecoveryOutcome::Corrupt) == "CORRUPT");
+    CHECK(peacock::stateName(RecoveryOutcome::NotStarted).empty());
+}
+
+/**
+ * @brief Returns the stored state of an attempt, or an empty string if it is not listed.
+ */
+std::string storedState(const peacock::RunRegistry& registry, const std::string& attemptId) {
+    const auto runs = registry.list();
+    if (!runs) {
+        return "<error>";
+    }
+    for (const auto& run : *runs) {
+        if (run.attemptId == attemptId) {
+            return run.state;
+        }
+    }
+    return "";
+}
+
+void testReconcileUpdatesEachAttemptFromItsWrapperFiles() {
+    auto root = std::filesystem::temp_directory_path() / "peacock_attempt_recovery_tests" / "reconcile";
+    std::filesystem::remove_all(root);
+    peacock::RunRegistry registry(root, std::chrono::seconds(3600));
+
+    // Every attempt starts as ACCEPTED, as if the agent had admitted it before a restart.
+    for (const char* id : {"att-running", "att-done", "att-corrupt", "att-nothing", "att-final"}) {
+        CHECK(registry.start(id).has_value());
+    }
+    writeFile(root / "att-running" / "identity", "v1 4242 555\n");
+    writeFile(root / "att-done" / "identity", "v1 4243 555\n");
+    writeFile(root / "att-done" / "exitcode", "v1 0 EXITED\n");
+    writeFile(root / "att-corrupt" / "identity", "v9 4244 555");
+    // att-nothing: no wrapper files at all, so its state stays ACCEPTED.
+    // att-final: already TERMINATED, and its identity still looks alive but there is no exitcode.
+    CHECK(registry.setState("att-final", "TERMINATED").has_value());
+    writeFile(root / "att-final" / "identity", "v1 4245 555\n");
+
+    // A wrapper started but the agent died before recording a state: the lock has no state.
+    std::filesystem::create_directories(root / "att-stateless");
+    writeFile(root / "att-stateless" / "identity", "v1 4246 555\n");
+
+    auto report = peacock::reconcileRuns(registry, liveProcess(555));
+    CHECK(report.has_value());
+    if (report) {
+        CHECK(report->examined == 6);
+        CHECK(report->updated == 4);  // running, done, corrupt, stateless
+    }
+
+    CHECK(storedState(registry, "att-running") == "RUNNING");
+    CHECK(storedState(registry, "att-done") == "TERMINATED");
+    CHECK(storedState(registry, "att-corrupt") == "CORRUPT");
+    CHECK(storedState(registry, "att-nothing") == "ACCEPTED");
+    CHECK(storedState(registry, "att-final") == "TERMINATED");
+    CHECK(storedState(registry, "att-stateless") == "RUNNING");
+}
+
+void testReconcileTurnsDeadProcessIntoNotConfirmed() {
+    auto root = std::filesystem::temp_directory_path() / "peacock_attempt_recovery_tests" / "reconcile_dead";
+    std::filesystem::remove_all(root);
+    peacock::RunRegistry registry(root, std::chrono::seconds(3600));
+    CHECK(registry.start("att-lost").has_value());
+    writeFile(root / "att-lost" / "identity", "v1 4242 555\n");
+
+    auto report = peacock::reconcileRuns(registry, noProcess());
+    CHECK(report.has_value() && report->updated == 1);
+    CHECK(storedState(registry, "att-lost") == "NOT_CONFIRMED");
+}
+
 #ifdef __linux__
 void testRealProbeSeesOwnProcessAsRunning() {
     auto dir = freshAttempt("real_self");
@@ -201,6 +275,9 @@ int main() {
     testExitCodeWinsOverRunningIdentity();
     testCorruptExitCodeIsCorruptEvenWithValidIdentity();
     testCorruptIdentityIsCorrupt();
+    testStateNames();
+    testReconcileUpdatesEachAttemptFromItsWrapperFiles();
+    testReconcileTurnsDeadProcessIntoNotConfirmed();
 #ifdef __linux__
     testRealProbeSeesOwnProcessAsRunning();
     testRealProbeSeesExitedChildAsNotConfirmed();

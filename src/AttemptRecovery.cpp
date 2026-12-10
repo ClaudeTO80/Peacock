@@ -177,6 +177,49 @@ std::expected<ExitRecord, std::string> parseExitCode(const std::string& text) {
     return ExitRecord{static_cast<int>(*code), reason};
 }
 
+std::string_view stateName(RecoveryOutcome outcome) {
+    switch (outcome) {
+        case RecoveryOutcome::Terminated:
+            return "TERMINATED";
+        case RecoveryOutcome::Running:
+            return "RUNNING";
+        case RecoveryOutcome::NotConfirmed:
+            return "NOT_CONFIRMED";
+        case RecoveryOutcome::Corrupt:
+            return "CORRUPT";
+        case RecoveryOutcome::NotStarted:
+            return "";
+    }
+    return "";
+}
+
+std::expected<ReconcileReport, RunRegistryError> reconcileRuns(RunRegistry& registry,
+                                                               const ProcessProbe& probe) {
+    const auto runs = registry.list();
+    if (!runs) {
+        return std::unexpected(runs.error());
+    }
+    ReconcileReport report;
+    for (const auto& run : *runs) {
+        ++report.examined;
+        // TERMINATED is final: its exitcode is never removed, so it is never rewritten.
+        if (run.state == "TERMINATED") {
+            continue;
+        }
+        const Recovery recovery = recoverAttempt(registry.root() / run.attemptId, probe);
+        const std::string_view target = stateName(recovery.outcome);
+        if (target.empty() || target == run.state) {
+            continue;
+        }
+        const auto written = registry.setState(run.attemptId, target);
+        if (!written) {
+            return std::unexpected(written.error());
+        }
+        ++report.updated;
+    }
+    return report;
+}
+
 Recovery recoverAttempt(const std::filesystem::path& attemptDir, const ProcessProbe& probe) {
     // 1. A valid exitcode settles the attempt. It is written last, atomically.
     if (const auto exitText = readFile(attemptDir / kExitCodeFile)) {
