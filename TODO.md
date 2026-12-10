@@ -1,0 +1,60 @@
+# TODO
+
+Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa versione.
+
+## Fatto (0.1.0)
+
+- [x] Struttura CMake con versione 0.1.0 e target `peacock_core`.
+- [x] `peacock::EventLog`: append con `seq` monotono, persistenza su file, ack con compattazione atomica (file temporaneo + rename).
+- [x] Stato `#state <last> <acked>` per non riavviare `seq` dopo un ack completo.
+- [x] Escape dei payload su una sola riga.
+- [x] Test unitari: 37 controlli, passati con GCC 13.3 (Debug `-Werror`, ASan + UBSan).
+- [x] Submodule TK4CPP in `3rdParty/tk4cpp`.
+- [x] Agente `peacock_agent` con `GET /health`, build con `-Werror`.
+
+## Prossimi passi (agente, prototipo Linux)
+
+- [x] Libreria HTTP: cpp-httplib v0.70.0 come submodule in `3rdParty/cpp-httplib`.
+- [x] Endpoint `/health` con stato `UP`, verificato con curl (200, JSON corretto).
+- [ ] Stato `DRAINING` in `/health` durante lo shutdown.
+- [ ] TLS obbligatorio (OpenSSL): oggi l'agente è solo HTTP su `127.0.0.1`.
+- [ ] Comando `startRun` idempotente sul `attemptId`, con lock di avvio `mkdir` nella cartella del tentativo.
+- [ ] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato.
+- [ ] Ricostruzione dello stato dai file dei wrapper dopo un riavvio dell'agente.
+- [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
+
+## Dipendenze da TK4CPP (da verificare nel codice)
+
+- [ ] Modulo `JWT`: supporta solo HS256 (da `CLAUDE.md` di TK4CPP). Verificare se esiste una denylist di `jti`. Se manca, va implementata.
+- [ ] Modulo `Process`: verificare l'implementazione di `ProcessPosix.cpp` e le estensioni P0 indicate nel documento (`identity()`, `resource_usage()`, `child_exited()`, `killed_by_request`).
+- [ ] Modulo `Zip`: confermare che usa libzip (non miniz, come riportato in una nota precedente) e testare zip64 con un file da 5 GB.
+- [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi.
+
+## Dispatcher
+
+- [ ] Idempotenza sulla chiave `(agentId, seq)`.
+- [ ] Ack con gap detection.
+- [ ] Macchina a stati dei run e dei tentativi, come specifica separata prima del codice.
+- [ ] Comando dell'operatore `DECLARED_DEAD` con attore e motivazione persistiti.
+- [ ] Timeout di silenzio (valore iniziale 2 ore, da calibrare).
+
+## Trasferimento file
+
+- [ ] Upload e download a chunk da 5 MB con SHA-256 per chunk e hash complessivo nel manifest.
+- [ ] Staging per `attemptId`, rinomina finale solo a file verificato.
+- [ ] Controllo zip slip all'estrazione degli archivi.
+
+## Decisioni aperte
+
+- [ ] Autenticazione reciproca tra dispatcher e agente: certificato TLS o segreto condiviso.
+- [ ] Gestore di licenze (FlexLM, RLM, Sentinel) e punto del checkout.
+- [ ] Shell dei comandi remoti su Windows: PowerShell o `cmd`.
+- [ ] Rapporto con JobRunner: sostituto, livello superiore o progetto separato.
+
+## Qualità e rilascio
+
+- [ ] Build con Clang 18 e con `libc++` (non verificato).
+- [ ] Build su Windows (non verificato).
+- [ ] Regole di installazione e `PeacockConfig.cmake` con `find_package(Peacock)`.
+- [ ] Test con GoogleTest, se si decide di adottarlo al posto dell'harness minimale.
+- [ ] Benchmark dei trasferimenti secondo gli scenari del documento di design.

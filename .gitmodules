@@ -1,0 +1,6 @@
+[submodule "3rdParty/tk4cpp"]
+	path = 3rdParty/tk4cpp
+	url = https://github.com/ClaudeTO80/tk4cpp
+[submodule "3rdParty/cpp-httplib"]
+	path = 3rdParty/cpp-httplib
+	url = https://github.com/yhirose/cpp-httplib
