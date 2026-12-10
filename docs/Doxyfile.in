@@ -6,6 +6,7 @@ PROJECT_NUMBER         = @PROJECT_VERSION@
 PROJECT_BRIEF          = "Distributed job dispatcher and agent built on TK4CPP"
 OUTPUT_DIRECTORY       = @CMAKE_BINARY_DIR@/docs
 OUTPUT_LANGUAGE        = English
+PROJECT_LOGO           = @PROJECT_SOURCE_DIR@/docs/doxygen/peacock-icon.png
 INPUT_ENCODING         = UTF-8
 
 INPUT                  = @PROJECT_SOURCE_DIR@/include \
@@ -30,6 +31,8 @@ WARN_NO_PARAMDOC       = YES
 WARN_AS_ERROR          = YES
 
 GENERATE_HTML          = YES
+HTML_HEADER            = @PROJECT_SOURCE_DIR@/docs/doxygen/header.html
+HTML_EXTRA_FILES       = @PROJECT_SOURCE_DIR@/assets/branding/favicon.ico                          @PROJECT_SOURCE_DIR@/assets/branding/favicon-32x32.png                          @PROJECT_SOURCE_DIR@/assets/branding/apple-touch-icon.png
 GENERATE_LATEX         = NO
 HAVE_DOT               = NO
 FULL_PATH_NAMES        = YES

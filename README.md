@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/branding/peacock-logo.png" width="420" alt="Peacock: open source C++ job scheduler">
+</p>
+
 # Peacock
 
 Peacock is a central dispatcher that runs jobs on several worker machines, written in C++23 on top of the TK4CPP framework.
@@ -84,6 +88,8 @@ tests/event_log_test.cpp       unit tests (minimal harness, no dependencies)
 docs/design-decisions.md       design decisions
 docs/crypto-module-evaluation.md  evaluation of a Crypto module for TK4CPP
 docs/Doxyfile.in               Doxygen configuration template
+docs/doxygen/                  Doxygen header (favicon links) and project icon
+assets/branding/               logo, icon, favicon.ico, favicon PNGs, apple-touch-icon
 3rdParty/cpp-httplib           submodule, tag v0.70.0
 3rdParty/tk4cpp                TK4CPP submodule (do not modify)
 ```
