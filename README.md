@@ -15,7 +15,9 @@ The project is in its first phase. The dispatcher is not implemented yet. This v
 - `peacock::EventLog`: a persistent, append-only event log with sequence numbers `seq` and acknowledgements. An event is removed from the file only after the dispatcher acknowledges it, so it is not lost after a crash or a network failure. See `include/Peacock/EventLog.hpp`.
 - `peacock_agent`: an agent that serves `GET /health` over HTTPS and answers `{"state":"UP","version":"0.1.0"}`, with the JSON built by `TK4CPP::JSON`. TLS is mandatory: the agent requires `--cert` and `--key` and does not listen in plain HTTP. It listens only on `127.0.0.1`. It does not yet have JWT authentication, `startRun`, or event sending.
 
-The full design is in [`docs/design-decisions.md`](docs/design-decisions.md). The evaluation of a shared `Crypto` module for TK4CPP is in [`docs/crypto-module-evaluation.md`](docs/crypto-module-evaluation.md).
+The full design is in [`docs/design-decisions.md`](docs/design-decisions.md). The evaluation of a shared `Crypto` module for TK4CPP is in [`docs/crypto-module-evaluation.md`](docs/crypto-module-evaluation.md). That module now exists on TK4CPP `main`, but this repository still pins the older TK4CPP 1.7.0 submodule and does not use it yet.
+
+The open items, the history of the work and the decisions still to take are in [`TODO.md`](TODO.md).
 
 ## Dependencies
 
@@ -24,7 +26,7 @@ The full design is in [`docs/design-decisions.md`](docs/design-decisions.md). Th
 - Ninja (recommended).
 - OpenSSL 3.0 or later, required by httplib for TLS.
 - [cpp-httplib](https://github.com/yhirose/cpp-httplib) v0.70.0, included as a submodule in `3rdParty/cpp-httplib` and used by the agent with OpenSSL.
-- [TK4CPP](https://github.com/ClaudeTO80/tk4cpp), included as a submodule in `3rdParty/tk4cpp`. Only the `JSON` module is built from it, with the jsoncpp backend. Its nested submodules are needed: `git submodule update --init --recursive`.
+- [TK4CPP](https://github.com/ClaudeTO80/tk4cpp), included as a submodule in `3rdParty/tk4cpp` (pinned at TK4CPP 1.7.0, commit `2147923`). Only the `JSON` module is built from it, with the jsoncpp backend. Its nested submodules are needed: `git submodule update --init --recursive`.
 - Doxygen 1.9 or later, only for the `docs` target.
 
 ## Clone
@@ -92,6 +94,7 @@ docs/doxygen/                  Doxygen header (favicon links) and project icon
 assets/branding/               logo, icon, favicon.ico, favicon PNGs, apple-touch-icon
 3rdParty/cpp-httplib           submodule, tag v0.70.0
 3rdParty/tk4cpp                TK4CPP submodule (do not modify)
+TODO.md                        activity log, open items and decisions
 ```
 
 ## License
