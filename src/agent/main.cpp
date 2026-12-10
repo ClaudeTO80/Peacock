@@ -3,14 +3,21 @@
  * @brief Entry point of the Peacock agent prototype.
  *
  * Serves the liveness endpoint `GET /health`, which the dispatcher polls to
- * decide whether this machine is reachable. Run states and the event log are
- * added in later versions.
+ * decide whether this machine is reachable. On SIGINT or SIGTERM the agent
+ * enters the `DRAINING` state: it keeps answering `/health` with that state
+ * for a short grace window, so the dispatcher can see the announced shutdown,
+ * then closes the listener. Run states and the event log are added in later
+ * versions.
  */
 #include <httplib.h>
 
-#include <cstdlib>
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <thread>
 
 #ifndef PEACOCK_VERSION
 #define PEACOCK_VERSION "0.0.0"
@@ -20,6 +27,24 @@ namespace {
 
 constexpr const char* kDefaultHost = "127.0.0.1";
 constexpr int kDefaultPort = 8080;
+
+/// Time during which `/health` keeps answering `DRAINING` before the listener closes.
+/// Initial value, to be calibrated against the dispatcher poll interval.
+constexpr std::chrono::seconds kDrainGrace{2};
+
+/// Set from the signal handler; only sig_atomic_t is written there.
+volatile std::sig_atomic_t g_shutdownRequested = 0;
+
+/// Set by the main thread once shutdown has been requested.
+std::atomic<bool> g_draining{false};
+
+/**
+ * @brief Records that a termination signal was received.
+ * @param signal Signal number (unused; both SIGINT and SIGTERM mean shutdown).
+ */
+void onShutdownSignal(int /*signal*/) {
+    g_shutdownRequested = 1;
+}
 
 /**
  * @brief Parses the optional port argument.
@@ -38,10 +63,18 @@ int parsePort(const char* arg) {
     return static_cast<int>(value);
 }
 
+/**
+ * @brief Returns the agent state reported by `/health`.
+ * @return `DRAINING` after a shutdown request, `UP` otherwise.
+ */
+const char* currentState() {
+    return g_draining.load() ? "DRAINING" : "UP";
+}
+
 }  // namespace
 
 /**
- * @brief Starts the agent HTTP server.
+ * @brief Starts the agent HTTP server and runs it until a termination signal.
  *
  * Usage: `peacock_agent [port]`. The server listens on 127.0.0.1 only.
  *
@@ -58,16 +91,36 @@ int main(int argc, char** argv) {
 
     httplib::Server server;
     server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
-        const std::string body =
-            std::string(R"({"state":"UP","version":")") + PEACOCK_VERSION + R"("})";
+        const std::string body = std::string(R"({"state":")") + currentState() +
+                                 R"(","version":")" + PEACOCK_VERSION + R"("})";
         res.set_content(body, "application/json");
     });
 
-    std::printf("peacock_agent %s listening on %s:%d\n", PEACOCK_VERSION, kDefaultHost, port);
-    std::fflush(stdout);
-    if (!server.listen(kDefaultHost, port)) {
+    // Bind in the main thread so a busy port is reported as a startup error.
+    if (!server.bind_to_port(kDefaultHost, port)) {
         std::fprintf(stderr, "cannot bind %s:%d\n", kDefaultHost, port);
         return 1;
     }
+
+    std::signal(SIGINT, onShutdownSignal);
+    std::signal(SIGTERM, onShutdownSignal);
+
+    std::printf("peacock_agent %s listening on %s:%d\n", PEACOCK_VERSION, kDefaultHost, port);
+    std::fflush(stdout);
+
+    std::thread serving([&server] { server.listen_after_bind(); });
+
+    while (g_shutdownRequested == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    g_draining = true;
+    std::printf("shutdown requested, draining for %lld s\n",
+                static_cast<long long>(kDrainGrace.count()));
+    std::fflush(stdout);
+
+    std::this_thread::sleep_for(kDrainGrace);
+    server.stop();
+    serving.join();
     return 0;
 }
