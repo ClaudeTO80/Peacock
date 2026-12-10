@@ -15,7 +15,8 @@ Questa versione contiene solo il primo componente del design:
 - `peacock_agent` — agente minimale con l'endpoint `GET /health` in HTTPS, che risponde
   `{"state":"UP","version":"0.1.0"}` e, dopo SIGINT/SIGTERM, `DRAINING` per 2 s. Ascolta
   solo su `127.0.0.1` e richiede certificato e chiave. `POST /runs/{attemptId}/start` ammette un
-  run in modo idempotente (il lancio del processo non è ancora implementato). Non ha ancora JWT né
+  run in modo idempotente; `GET /runs` elenca i tentativi, con `ORPHANED_START` per i lock senza
+  stato più vecchi di `--orphan-timeout`. Il lancio del processo non è ancora implementato. Non ha ancora JWT né
   invio di eventi.
 
 Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.

@@ -52,6 +52,7 @@ struct Options {
     std::string certPath;      ///< PEM certificate; required.
     std::string keyPath;       ///< PEM private key; required.
     std::string runsDir = "peacock-runs";  ///< Root of the per-attempt run registry.
+    long orphanTimeoutSeconds = 60;        ///< Age after which a stateless start lock is ORPHANED_START.
 };
 
 /**
@@ -87,7 +88,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
     bool portSeen = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--cert" || arg == "--key" || arg == "--runs-dir") {
+        if (arg == "--cert" || arg == "--key" || arg == "--runs-dir" || arg == "--orphan-timeout") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -96,8 +97,15 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.certPath = value;
             } else if (arg == "--key") {
                 out.keyPath = value;
-            } else {
+            } else if (arg == "--runs-dir") {
                 out.runsDir = value;
+            } else {
+                char* end = nullptr;
+                const long seconds = std::strtol(value.c_str(), &end, 10);
+                if (end == value.c_str() || *end != '\0' || seconds < 0) {
+                    return false;
+                }
+                out.orphanTimeoutSeconds = seconds;
             }
         } else if (!portSeen) {
             out.port = parsePort(argv[i]);
@@ -125,6 +133,8 @@ std::pair<const char*, int> describeOutcome(peacock::StartOutcome outcome) {
             return {"existing", 200};
         case peacock::StartOutcome::InProgress:
             return {"in_progress", 409};
+        case peacock::StartOutcome::OrphanedStart:
+            return {"orphaned_start", 409};
     }
     return {"unknown", 500};
 }
@@ -155,7 +165,7 @@ int main(int argc, char** argv) {
     if (!parseArgs(argc, argv, options)) {
         std::fprintf(stderr,
                      "usage: %s [port] --cert CERT.pem --key KEY.pem [--runs-dir DIR] "
-                     "(TLS is required)\n",
+                     "[--orphan-timeout SECONDS] (TLS is required)\n",
                      argv[0]);
         return 2;
     }
@@ -180,7 +190,26 @@ int main(int argc, char** argv) {
     });
 
     // Idempotent per attemptId: a repeated request never starts a second run.
-    peacock::RunRegistry registry(options.runsDir);
+    peacock::RunRegistry registry(
+        options.runsDir, std::chrono::seconds(options.orphanTimeoutSeconds));
+    server.Get("/runs", [&registry](const httplib::Request&, httplib::Response& res) {
+        const auto runs = registry.list();
+        if (!runs) {
+            res.status = 500;
+            res.set_content(R"({"error":"registry error"})", "application/json");
+            return;
+        }
+        std::string body = "[";
+        for (std::size_t i = 0; i < runs->size(); ++i) {
+            const auto& run = (*runs)[i];
+            if (i > 0) {
+                body += ",";
+            }
+            body += R"({"attemptId":")" + run.attemptId + R"(","state":")" + run.state + R"("})";
+        }
+        body += "]";
+        res.set_content(body, "application/json");
+    });
     server.Post(R"(/runs/([^/]+)/start)", [&registry](const httplib::Request& req,
                                                        httplib::Response& res) {
         const std::string attemptId = req.matches[1];

@@ -7,16 +7,23 @@
  * run is admitted per attempt. Repeated requests for the same attempt receive
  * the stored state and never create a second run.
  *
+ * A lock that has no state file for longer than the orphan timeout is an
+ * orphaned start: the agent crashed between taking the lock and recording the
+ * state. Such a lock is reported as ORPHANED_START and is never replaced by the
+ * agent itself; an operator must declare the attempt dead first.
+ *
  * This class only admits runs and records their state. Launching the process
  * is the job of the execution wrapper, which is not part of this component yet.
  */
 #ifndef PEACOCK_RUN_REGISTRY_HPP
 #define PEACOCK_RUN_REGISTRY_HPP
 
+#include <chrono>
 #include <expected>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace peacock {
 
@@ -24,9 +31,10 @@ namespace peacock {
  * @brief Result of a start request.
  */
 enum class StartOutcome {
-    Created,     ///< This call admitted the attempt; the lock directory was created now.
-    Existing,    ///< The attempt was already admitted; the stored state is returned.
-    InProgress,  ///< The lock exists but the state is not written yet (concurrent or interrupted start).
+    Created,       ///< This call admitted the attempt; the lock directory was created now.
+    Existing,      ///< The attempt was already admitted; the stored state is returned.
+    InProgress,    ///< The lock exists, has no state yet, and is younger than the orphan timeout.
+    OrphanedStart, ///< The lock exists with no state and is older than the orphan timeout.
 };
 
 /**
@@ -34,7 +42,15 @@ enum class StartOutcome {
  */
 struct StartResult {
     StartOutcome outcome;  ///< What happened to the request.
-    std::string state;     ///< State of the attempt; empty when InProgress.
+    std::string state;     ///< State of the attempt; empty when InProgress or OrphanedStart.
+};
+
+/**
+ * @brief One entry returned by RunRegistry::list().
+ */
+struct RunSummary {
+    std::string attemptId;  ///< Identifier of the attempt.
+    std::string state;      ///< Stored state, or ORPHANED_START / STARTING when no state exists.
 };
 
 /**
@@ -58,7 +74,8 @@ struct RunRegistryError {
  *
  * Layout: `<root>/<attemptId>/state` holds the state of the attempt. The state
  * file is written through a temporary file and a rename, so a reader never sees
- * a partial value.
+ * a partial value. The age of a lock is the modification time of its directory,
+ * which stays fixed while the directory is empty.
  *
  * @note Thread-safe for distinct attempt identifiers: admission relies on the
  *       atomicity of directory creation in the filesystem.
@@ -68,8 +85,9 @@ public:
     /**
      * @brief Creates a registry rooted at @p root. The directory is created on first use.
      * @param root Directory that holds one subdirectory per attempt.
+     * @param orphanTimeout Age after which a lock without state is ORPHANED_START.
      */
-    explicit RunRegistry(std::filesystem::path root);
+    RunRegistry(std::filesystem::path root, std::chrono::seconds orphanTimeout);
 
     /**
      * @brief Admits the attempt if it is new, otherwise returns its stored state.
@@ -79,6 +97,12 @@ public:
     std::expected<StartResult, RunRegistryError> start(std::string_view attemptId);
 
     /**
+     * @brief Lists every attempt under the root, sorted by identifier.
+     * @return One summary per valid attempt directory, or an error if the root cannot be read.
+     */
+    std::expected<std::vector<RunSummary>, RunRegistryError> list() const;
+
+    /**
      * @brief Checks that an attempt identifier is safe to use as a directory name.
      * @param attemptId Candidate identifier.
      * @return true if the identifier has 1 to 64 characters from `[A-Za-z0-9_-]`.
@@ -86,7 +110,8 @@ public:
     static bool isValidAttemptId(std::string_view attemptId);
 
 private:
-    std::filesystem::path root_;  ///< Directory that holds one subdirectory per attempt.
+    std::filesystem::path root_;          ///< Directory that holds one subdirectory per attempt.
+    std::chrono::seconds orphanTimeout_;  ///< Age after which a stateless lock is orphaned.
 };
 
 }  // namespace peacock

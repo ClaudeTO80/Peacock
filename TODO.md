@@ -22,7 +22,9 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Ammissione dei run idempotente sul `attemptId` (`POST /runs/{attemptId}/start`): lock di avvio `mkdir` nella cartella del tentativo, stato `ACCEPTED` persistito; un secondo comando risponde con lo stato esistente (200), un lock senza stato risponde 409, un id non valido 400. Verificato con 20 richieste concorrenti: un solo run ammesso.
 - [ ] Lancio del processo tramite il wrapper distaccato: dipende dal modulo Process (estensioni P0 e `ProcessPosix.cpp`). Oggi l'ammissione non avvia nulla.
 - [ ] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato.
-- [ ] Ricostruzione dello stato dai file dei wrapper dopo un riavvio dell'agente.
+- [x] Lock senza stato visibile come `ORPHANED_START` dopo timeout (`--orphan-timeout`, default 60 s, da calibrare); `GET /runs` elenca i tentativi. L'agente non sostituisce mai un orfano; lo sblocco richiede la dichiarazione dell'operatore.
+- [x] Documento a parte sul formato dei file del wrapper (`docs/Peacock-wrapper-formato-file.md`), in stato di proposta da rivedere prima del codice.
+- [ ] Ricostruzione dello stato dai file dei wrapper dopo un riavvio dell'agente: dipende dal formato del documento sopra, ancora da approvare.
 - [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
 
 ## Dipendenze da TK4CPP (da verificare nel codice)

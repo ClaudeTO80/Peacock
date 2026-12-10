@@ -5,6 +5,7 @@
 #include "Peacock/RunRegistry.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +26,11 @@ int g_checks = 0;
             std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
         }                                                                        \
     } while (0)
+
+/// Orphan timeout that no test lock reaches: a stateless lock stays InProgress.
+constexpr std::chrono::seconds kNeverOrphaned{3600};
+/// Orphan timeout of zero: every stateless lock is immediately an orphan.
+constexpr std::chrono::seconds kAlwaysOrphaned{0};
 
 /**
  * @brief Returns a fresh, empty directory for one test case.
@@ -52,7 +58,7 @@ void testIdValidation() {
 }
 
 void testFirstStartIsCreatedAndSecondIsExisting() {
-    peacock::RunRegistry registry(freshRoot("first_then_existing"));
+    peacock::RunRegistry registry(freshRoot("first_then_existing"), kNeverOrphaned);
 
     auto first = registry.start("att-1");
     CHECK(first.has_value());
@@ -70,7 +76,7 @@ void testFirstStartIsCreatedAndSecondIsExisting() {
 }
 
 void testAttemptsAreIndependent() {
-    peacock::RunRegistry registry(freshRoot("independent"));
+    peacock::RunRegistry registry(freshRoot("independent"), kNeverOrphaned);
     auto a = registry.start("att-a");
     auto b = registry.start("att-b");
     CHECK(a.has_value() && a->outcome == peacock::StartOutcome::Created);
@@ -78,7 +84,7 @@ void testAttemptsAreIndependent() {
 }
 
 void testInvalidIdIsRejected() {
-    peacock::RunRegistry registry(freshRoot("invalid_id"));
+    peacock::RunRegistry registry(freshRoot("invalid_id"), kNeverOrphaned);
     auto result = registry.start("../escape");
     CHECK(!result.has_value());
     if (!result) {
@@ -86,10 +92,10 @@ void testInvalidIdIsRejected() {
     }
 }
 
-void testHeldLockWithoutStateIsInProgress() {
-    auto root = freshRoot("lock_without_state");
-    std::filesystem::create_directories(root / "att-held");  // lock taken, state not written yet
-    peacock::RunRegistry registry(root);
+void testFreshLockWithoutStateIsInProgress() {
+    auto root = freshRoot("fresh_lock_without_state");
+    std::filesystem::create_directories(root / "att-held");
+    peacock::RunRegistry registry(root, kNeverOrphaned);
     auto result = registry.start("att-held");
     CHECK(result.has_value());
     if (result) {
@@ -98,11 +104,62 @@ void testHeldLockWithoutStateIsInProgress() {
     }
 }
 
+void testOldLockWithoutStateIsOrphanedAndNeverReplaced() {
+    auto root = freshRoot("orphaned_lock");
+    std::filesystem::create_directories(root / "att-orphan");
+    peacock::RunRegistry registry(root, kAlwaysOrphaned);
+
+    auto first = registry.start("att-orphan");
+    CHECK(first.has_value());
+    if (first) {
+        CHECK(first->outcome == peacock::StartOutcome::OrphanedStart);
+    }
+
+    // The agent must not take over the lock: a second request reports the same orphan,
+    // and no state is ever written for it.
+    auto second = registry.start("att-orphan");
+    CHECK(second.has_value() && second->outcome == peacock::StartOutcome::OrphanedStart);
+    CHECK(!std::filesystem::exists(root / "att-orphan" / "state"));
+}
+
+void testListReportsEveryAttemptWithItsState() {
+    auto root = freshRoot("list");
+    peacock::RunRegistry admitted(root, kNeverOrphaned);
+    CHECK(admitted.start("att-done").has_value());
+    std::filesystem::create_directories(root / "att-starting");
+
+    auto runs = admitted.list();
+    CHECK(runs.has_value());
+    if (runs) {
+        CHECK(runs->size() == 2);
+        if (runs->size() == 2) {
+            CHECK((*runs)[0].attemptId == "att-done");
+            CHECK((*runs)[0].state == "ACCEPTED");
+            CHECK((*runs)[1].attemptId == "att-starting");
+            CHECK((*runs)[1].state == "STARTING");
+        }
+    }
+
+    peacock::RunRegistry orphaning(root, kAlwaysOrphaned);
+    auto orphanRuns = orphaning.list();
+    CHECK(orphanRuns.has_value());
+    if (orphanRuns && orphanRuns->size() == 2) {
+        CHECK((*orphanRuns)[1].state == "ORPHANED_START");
+    }
+}
+
+void testListOfMissingRootIsEmpty() {
+    auto root = freshRoot("list_missing_root") / "never-created";
+    peacock::RunRegistry registry(root, kNeverOrphaned);
+    auto runs = registry.list();
+    CHECK(runs.has_value() && runs->empty());
+}
+
 void testRootUnderFileIsIoError() {
     auto base = freshRoot("root_is_file");
     auto blocker = base / "not_a_dir";
     std::ofstream(blocker) << "x";
-    peacock::RunRegistry registry(blocker / "runs");
+    peacock::RunRegistry registry(blocker / "runs", kNeverOrphaned);
     auto result = registry.start("att-1");
     CHECK(!result.has_value());
     if (!result) {
@@ -111,7 +168,7 @@ void testRootUnderFileIsIoError() {
 }
 
 void testConcurrentStartAdmitsExactlyOne() {
-    peacock::RunRegistry registry(freshRoot("concurrent"));
+    peacock::RunRegistry registry(freshRoot("concurrent"), kNeverOrphaned);
     constexpr int kThreads = 16;
     std::atomic<int> created{0};
     std::atomic<int> errors{0};
@@ -141,7 +198,10 @@ int main() {
     testFirstStartIsCreatedAndSecondIsExisting();
     testAttemptsAreIndependent();
     testInvalidIdIsRejected();
-    testHeldLockWithoutStateIsInProgress();
+    testFreshLockWithoutStateIsInProgress();
+    testOldLockWithoutStateIsOrphanedAndNeverReplaced();
+    testListReportsEveryAttemptWithItsState();
+    testListOfMissingRootIsEmpty();
     testRootUnderFileIsIoError();
     testConcurrentStartAdmitsExactlyOne();
 

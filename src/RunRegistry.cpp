@@ -4,6 +4,7 @@
  */
 #include "Peacock/RunRegistry.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <fstream>
 #include <iterator>
@@ -18,6 +19,8 @@ namespace {
 constexpr std::size_t kMaxAttemptIdLength = 64;
 constexpr const char* kStateFile = "state";
 constexpr const char* kInitialState = "ACCEPTED";
+constexpr const char* kOrphanedState = "ORPHANED_START";
+constexpr const char* kStartingState = "STARTING";
 
 /**
  * @brief Writes @p value to @p target through a temporary file and a rename.
@@ -58,9 +61,25 @@ std::pair<bool, std::string> readState(const std::filesystem::path& stateFile) {
     return {true, value};
 }
 
+/**
+ * @brief Measures how long a lock directory has existed.
+ * @param lockDir Attempt directory used as the lock.
+ * @return The age in seconds, or an error message if the time cannot be read.
+ */
+std::expected<std::chrono::seconds, std::string> lockAge(const std::filesystem::path& lockDir) {
+    std::error_code ec;
+    const auto modified = std::filesystem::last_write_time(lockDir, ec);
+    if (ec) {
+        return std::unexpected(ec.message());
+    }
+    const auto age = std::filesystem::file_time_type::clock::now() - modified;
+    return std::chrono::duration_cast<std::chrono::seconds>(age);
+}
+
 }  // namespace
 
-RunRegistry::RunRegistry(std::filesystem::path root) : root_(std::move(root)) {}
+RunRegistry::RunRegistry(std::filesystem::path root, std::chrono::seconds orphanTimeout)
+    : root_(std::move(root)), orphanTimeout_(orphanTimeout) {}
 
 bool RunRegistry::isValidAttemptId(std::string_view attemptId) {
     if (attemptId.empty() || attemptId.size() > kMaxAttemptIdLength) {
@@ -112,11 +131,56 @@ std::expected<StartResult, RunRegistryError> RunRegistry::start(std::string_view
     }
 
     const auto [found, state] = readState(stateFile);
-    if (!found) {
-        // Another caller holds the lock but has not written the state yet.
-        return StartResult{StartOutcome::InProgress, {}};
+    if (found) {
+        return StartResult{StartOutcome::Existing, state};
     }
-    return StartResult{StartOutcome::Existing, state};
+
+    // The lock exists without a state: either a concurrent start is finishing,
+    // or the agent died between the two steps.
+    const auto age = lockAge(attemptDir);
+    if (!age) {
+        return std::unexpected(RunRegistryError{
+            RunRegistryErrorCode::IoError, "cannot read lock age: " + age.error()});
+    }
+    if (*age >= orphanTimeout_) {
+        return StartResult{StartOutcome::OrphanedStart, {}};
+    }
+    return StartResult{StartOutcome::InProgress, {}};
+}
+
+std::expected<std::vector<RunSummary>, RunRegistryError> RunRegistry::list() const {
+    std::vector<RunSummary> runs;
+    std::error_code ec;
+    if (!std::filesystem::exists(root_, ec)) {
+        return runs;  // no attempt has been admitted yet
+    }
+    std::filesystem::directory_iterator it(root_, ec);
+    if (ec) {
+        return std::unexpected(RunRegistryError{
+            RunRegistryErrorCode::IoError, "cannot read registry root: " + ec.message()});
+    }
+    for (const auto& entry : it) {
+        std::error_code entryEc;
+        if (!entry.is_directory(entryEc)) {
+            continue;
+        }
+        const std::string attemptId = entry.path().filename().string();
+        if (!isValidAttemptId(attemptId)) {
+            continue;
+        }
+        const auto [found, state] = readState(entry.path() / kStateFile);
+        if (found) {
+            runs.push_back({attemptId, state});
+            continue;
+        }
+        const auto age = lockAge(entry.path());
+        const bool orphaned = age && *age >= orphanTimeout_;
+        runs.push_back({attemptId, orphaned ? kOrphanedState : kStartingState});
+    }
+    std::sort(runs.begin(), runs.end(), [](const RunSummary& a, const RunSummary& b) {
+        return a.attemptId < b.attemptId;
+    });
+    return runs;
 }
 
 }  // namespace peacock
