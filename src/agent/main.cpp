@@ -90,6 +90,12 @@ int main(int argc, char** argv) {
     }
 
     httplib::Server server;
+    // cpp-httplib defaults to SO_REUSEPORT on Linux, which lets a second agent
+    // bind a port already in use. SO_REUSEADDR keeps restarts working over
+    // TIME_WAIT without allowing a second listener.
+    server.set_socket_options([](auto sock) {
+        httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+    });
     server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
         const std::string body = std::string(R"({"state":")") + currentState() +
                                  R"(","version":")" + PEACOCK_VERSION + R"("})";
