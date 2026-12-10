@@ -21,7 +21,8 @@ set(HTTPLIB_COMPILE OFF CACHE BOOL "" FORCE)
 add_subdirectory(3rdParty/cpp-httplib EXCLUDE_FROM_ALL)
 
 add_library(peacock_core
-    src/EventLog.cpp)
+    src/EventLog.cpp
+    src/RunRegistry.cpp)
 target_include_directories(peacock_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -41,4 +42,10 @@ if(PEACOCK_BUILD_TESTS)
     target_link_libraries(peacock_event_log_tests PRIVATE peacock_core)
     target_compile_options(peacock_event_log_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME event_log COMMAND peacock_event_log_tests)
+
+    find_package(Threads REQUIRED)
+    add_executable(peacock_run_registry_tests tests/run_registry_test.cpp)
+    target_link_libraries(peacock_run_registry_tests PRIVATE peacock_core Threads::Threads)
+    target_compile_options(peacock_run_registry_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME run_registry COMMAND peacock_run_registry_tests)
 endif()

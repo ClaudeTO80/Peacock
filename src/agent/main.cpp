@@ -3,14 +3,18 @@
  * @brief Entry point of the Peacock agent prototype.
  *
  * Serves the liveness endpoint `GET /health` over TLS, which the dispatcher
- * polls to decide whether this machine is reachable. TLS is mandatory: the
- * agent refuses to start without a certificate and private key. On SIGINT or
+ * polls to decide whether this machine is reachable, and `POST
+ * /runs/{attemptId}/start`, which admits a run idempotently (launching the
+ * process is not implemented yet). TLS is mandatory: the agent refuses to
+ * start without a certificate and private key. On SIGINT or
  * SIGTERM the agent enters the `DRAINING` state: it keeps answering `/health`
  * with that state for a short grace window, so the dispatcher can see the
  * announced shutdown, then closes the listener. Run states and the event log
  * are added in later versions.
  */
 #include <httplib.h>
+
+#include "Peacock/RunRegistry.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -19,6 +23,7 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <utility>
 
 #ifndef PEACOCK_VERSION
 #define PEACOCK_VERSION "0.0.0"
@@ -46,6 +51,7 @@ struct Options {
     int port = kDefaultPort;   ///< TCP port on 127.0.0.1.
     std::string certPath;      ///< PEM certificate; required.
     std::string keyPath;       ///< PEM private key; required.
+    std::string runsDir = "peacock-runs";  ///< Root of the per-attempt run registry.
 };
 
 /**
@@ -81,11 +87,18 @@ bool parseArgs(int argc, char** argv, Options& out) {
     bool portSeen = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--cert" || arg == "--key") {
+        if (arg == "--cert" || arg == "--key" || arg == "--runs-dir") {
             if (i + 1 >= argc) {
                 return false;
             }
-            (arg == "--cert" ? out.certPath : out.keyPath) = argv[++i];
+            const std::string value = argv[++i];
+            if (arg == "--cert") {
+                out.certPath = value;
+            } else if (arg == "--key") {
+                out.keyPath = value;
+            } else {
+                out.runsDir = value;
+            }
         } else if (!portSeen) {
             out.port = parsePort(argv[i]);
             if (out.port < 0) {
@@ -97,6 +110,23 @@ bool parseArgs(int argc, char** argv, Options& out) {
         }
     }
     return !out.certPath.empty() && !out.keyPath.empty();
+}
+
+/**
+ * @brief Maps a start outcome to a JSON description and an HTTP status.
+ * @param outcome Result returned by RunRegistry::start().
+ * @return Name used in the response and the HTTP status code.
+ */
+std::pair<const char*, int> describeOutcome(peacock::StartOutcome outcome) {
+    switch (outcome) {
+        case peacock::StartOutcome::Created:
+            return {"created", 202};
+        case peacock::StartOutcome::Existing:
+            return {"existing", 200};
+        case peacock::StartOutcome::InProgress:
+            return {"in_progress", 409};
+    }
+    return {"unknown", 500};
 }
 
 /**
@@ -124,7 +154,8 @@ int main(int argc, char** argv) {
     Options options;
     if (!parseArgs(argc, argv, options)) {
         std::fprintf(stderr,
-                     "usage: %s [port] --cert CERT.pem --key KEY.pem (TLS is required)\n",
+                     "usage: %s [port] --cert CERT.pem --key KEY.pem [--runs-dir DIR] "
+                     "(TLS is required)\n",
                      argv[0]);
         return 2;
     }
@@ -146,6 +177,29 @@ int main(int argc, char** argv) {
         const std::string body = std::string(R"({"state":")") + currentState() +
                                  R"(","version":")" + PEACOCK_VERSION + R"("})";
         res.set_content(body, "application/json");
+    });
+
+    // Idempotent per attemptId: a repeated request never starts a second run.
+    peacock::RunRegistry registry(options.runsDir);
+    server.Post(R"(/runs/([^/]+)/start)", [&registry](const httplib::Request& req,
+                                                       httplib::Response& res) {
+        const std::string attemptId = req.matches[1];
+        const auto result = registry.start(attemptId);
+        if (!result) {
+            const bool invalid =
+                result.error().code == peacock::RunRegistryErrorCode::InvalidAttemptId;
+            res.status = invalid ? 400 : 500;
+            res.set_content(R"({"error":")" +
+                                std::string(invalid ? "invalid attemptId" : "registry error") +
+                                R"("})",
+                            "application/json");
+            return;
+        }
+        const auto [name, status] = describeOutcome(result->outcome);
+        res.status = status;
+        res.set_content(R"({"attemptId":")" + attemptId + R"(","outcome":")" + name +
+                            R"(","state":")" + result->state + R"("})",
+                        "application/json");
     });
 
     // Bind in the main thread so a busy port is reported as a startup error.

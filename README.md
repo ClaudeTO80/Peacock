@@ -14,7 +14,8 @@ Questa versione contiene solo il primo componente del design:
   dispatcher, così un evento non si perde dopo un crash o una caduta di rete.
 - `peacock_agent` — agente minimale con l'endpoint `GET /health` in HTTPS, che risponde
   `{"state":"UP","version":"0.1.0"}` e, dopo SIGINT/SIGTERM, `DRAINING` per 2 s. Ascolta
-  solo su `127.0.0.1` e richiede certificato e chiave. Non ha ancora JWT, `startRun` né
+  solo su `127.0.0.1` e richiede certificato e chiave. `POST /runs/{attemptId}/start` ammette un
+  run in modo idempotente (il lancio del processo non è ancora implementato). Non ha ancora JWT né
   invio di eventi.
 
 Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.
@@ -57,8 +58,9 @@ Esecuzione dell'agente:
 
 ```sh
 # TLS obbligatorio: certificato e chiave PEM. La porta è opzionale, default 8080.
-./build/peacock_agent 8080 --cert cert.pem --key key.pem
+./build/peacock_agent 8080 --cert cert.pem --key key.pem [--runs-dir peacock-runs]
 curl --cacert cert.pem https://127.0.0.1:8080/health
+curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/start   # 202 la prima volta, poi 200
 ```
 
 ## Verifiche eseguite
