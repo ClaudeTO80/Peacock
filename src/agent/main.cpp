@@ -165,7 +165,13 @@ int main(int argc, char** argv) {
     //
     // The lambda is generic because httplib::SocketOptions takes a platform-specific socket_t.
     server.set_socket_options([](auto sock) {
+#ifdef _WIN32
+        // Windows: SO_REUSEADDR lets another process steal a bound port, so SO_EXCLUSIVEADDRUSE
+        // is used instead to forbid a second bind. UNVERIFIED: not compiled on Windows (see TODO.md).
+        httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
     });
 
     server.Get("/health", handleHealth);

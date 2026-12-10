@@ -26,8 +26,8 @@ Current version: **0.1.0**. The status of each item refers to this version.
 - [ ] Rebuild the state from the wrapper files after an agent restart.
 - [ ] Integration tests: agent crash between append and ack, resend, no event lost or duplicated.
 - [ ] Automated tests for the HTTPS service (today it is verified manually with curl).
-- [ ] Windows: `SO_REUSEADDR` does not behave like on Linux; evaluate `SO_EXCLUSIVEADDRUSE`. Not verified.
-- [ ] Windows: `std::filesystem::rename` over an existing file is not guaranteed to be atomic; the event-log compaction needs a Windows-specific strategy (for example `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`).
+- [x] Windows (code written, NOT compiled or run on Windows): the agent uses `SO_EXCLUSIVEADDRUSE` instead of `SO_REUSEADDR`; the event-log compaction uses `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`.
+- [ ] Durability gap (open, found in review): `EventLog::append()` and `rewrite()` call `flush()`, which hands data to the OS but does not force it to disk. A power loss can lose the last records. Add `fsync` on POSIX (and `FlushFileBuffers` on Windows) before the rename and after each append.
 
 ## Crypto (to decide)
 

@@ -10,6 +10,16 @@
  */
 #include "Peacock/EventLog.hpp"
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 #include <charconv>
 #include <cstdio>
 #include <fstream>
@@ -112,8 +122,8 @@ std::expected<std::uint64_t, EventLogError> parseU64(std::string_view text) {
  * @details
  * Writes the new content to `<path>.tmp`, closes it, then renames it over @p path.
  * `std::filesystem::rename` replaces the destination atomically on POSIX file systems, so a
- * crash leaves either the previous or the new file. On Windows the replacement is not
- * guaranteed to be atomic; see TODO.md.
+ * crash leaves either the previous or the new file. On Windows, MoveFileExW with
+ * MOVEFILE_WRITE_THROUGH is used instead (UNVERIFIED on Windows, see TODO.md).
  *
  * @param path Destination file.
  * @param lastSeq Highest sequence number ever assigned, written to the state line.
@@ -142,11 +152,21 @@ std::expected<void, EventLogError> rewrite(const std::filesystem::path& path, st
             return std::unexpected(EventLogError{EventLogErrorCode::IoError, "cannot write temporary file"});
         }
     }
+#ifdef _WIN32
+    // Windows: MoveFileExW replaces the destination (MOVEFILE_REPLACE_EXISTING) and, with
+    // MOVEFILE_WRITE_THROUGH, returns only after the move has reached the disk.
+    // UNVERIFIED: this branch has not been compiled or run on Windows (see TODO.md).
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return std::unexpected(EventLogError{EventLogErrorCode::IoError,
+                                             "MoveFileExW failed, error " + std::to_string(GetLastError())});
+    }
+#else
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
         return std::unexpected(EventLogError{EventLogErrorCode::IoError, ec.message()});
     }
+#endif
     return {};
 }
 
