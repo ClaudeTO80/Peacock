@@ -67,9 +67,10 @@ curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/start   # 202 l
 
 | Configurazione | Risultato |
 |---|---|
-| GCC 13.3, Debug, `-Werror`, Ninja | build OK, 0 warning; `event_log`: 37 controlli, 0 falliti |
-| GCC 13.3, Debug, AddressSanitizer + UndefinedBehaviorSanitizer | 37 controlli, 0 falliti, nessun report |
-| Agente, Debug, `-Werror`: `GET /health` | 200 con `{"state":"UP","version":"0.1.0"}`; rotta sconosciuta 404; porta 0 e porta non numerica: uscita 2 |
+| GCC 13.3, Debug, `-Werror`, Ninja | build OK, 0 warning; `event_log`: 37 controlli, 0 falliti; `run_registry`: 26 controlli, 0 falliti |
+| GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | `event_log`: 37 controlli, 0 falliti; `run_registry`: 26 controlli, 0 falliti, nessun report |
+| GCC 13.3, ThreadSanitizer | `run_registry` (incluso test di 16 start concorrenti sullo stesso `attemptId`): 26 controlli, 0 falliti |
+| Agente, Debug, `-Werror`, HTTPS | `GET /health` 200 `UP`, poi `DRAINING` dopo SIGTERM e uscita 0; rotta sconosciuta 404; HTTP in chiaro senza risposta; `POST /runs/{attemptId}/start` 202, poi 200, 409 su lock senza stato, 400 su id non valido; 20 start concorrenti: una sola 202; porta occupata: uscita 1; argomenti non validi o certificato mancante: uscita 2 |
 
 Non verificato: Clang, Windows, macOS, installazione del pacchetto (`find_package`) —
 le regole di installazione non sono ancora scritte.
