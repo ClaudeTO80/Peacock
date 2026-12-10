@@ -19,6 +19,10 @@ Questa versione contiene solo il primo componente del design:
   stato più vecchi di `--orphan-timeout`. Il lancio del processo non è ancora implementato. Non ha ancora JWT né
   invio di eventi.
 
+- `peacock::recoverAttempt` — ricostruisce lo stato di un tentativo dai file del wrapper
+  (`identity`, `exitcode`), secondo `docs/Peacock-wrapper-formato-file.md`. Non ancora collegato
+  all'avvio dell'agente.
+
 Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.
 
 ## Dipendenze

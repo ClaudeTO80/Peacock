@@ -1,7 +1,7 @@
-# Peacock: formato dei file del wrapper (proposta)
+# Peacock: formato dei file del wrapper
 
-Stato: **[P] proposta, da rivedere prima del codice**. Nessuna parte di questo
-documento è implementata. Il wrapper dipende dalle estensioni P0 del modulo
+Stato: **approvato** il 2026-12-11 come formato dei file. Implementata la sola
+lettura e ricostruzione (`AttemptRecovery`); il wrapper che scrive i file non esiste ancora. Il wrapper dipende dalle estensioni P0 del modulo
 `Process` di TK4CPP (`identity()`, `killed_by_request`, `resource_usage()`,
 `child_exited()`), ancora da scrivere.
 

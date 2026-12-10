@@ -24,7 +24,8 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [ ] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato.
 - [x] Lock senza stato visibile come `ORPHANED_START` dopo timeout (`--orphan-timeout`, default 60 s, da calibrare); `GET /runs` elenca i tentativi. L'agente non sostituisce mai un orfano; lo sblocco richiede la dichiarazione dell'operatore.
 - [x] Documento a parte sul formato dei file del wrapper (`docs/Peacock-wrapper-formato-file.md`), in stato di proposta da rivedere prima del codice.
-- [ ] Ricostruzione dello stato dai file dei wrapper dopo un riavvio dell'agente: dipende dal formato del documento sopra, ancora da approvare.
+- [x] Ricostruzione dello stato dai file dei wrapper (`peacock::recoverAttempt`): ordine di `docs/Peacock-wrapper-formato-file.md` sezione 6, pid riciclato riconosciuto dallo starttime, file corrotti segnalati e mai indovinati. Verificato su Linux con processo reale e figlio terminato; 34 controlli.
+- [ ] Collegamento della ricostruzione all'avvio dell'agente: decidere come riscrivere lo stato `ACCEPTED` in base all'esito (non ancora deciso).
 - [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
 
 ## Dipendenze da TK4CPP (da verificare nel codice)

@@ -22,7 +22,8 @@ add_subdirectory(3rdParty/cpp-httplib EXCLUDE_FROM_ALL)
 
 add_library(peacock_core
     src/EventLog.cpp
-    src/RunRegistry.cpp)
+    src/RunRegistry.cpp
+    src/AttemptRecovery.cpp)
 target_include_directories(peacock_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -48,4 +49,9 @@ if(PEACOCK_BUILD_TESTS)
     target_link_libraries(peacock_run_registry_tests PRIVATE peacock_core Threads::Threads)
     target_compile_options(peacock_run_registry_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME run_registry COMMAND peacock_run_registry_tests)
+
+    add_executable(peacock_attempt_recovery_tests tests/attempt_recovery_test.cpp)
+    target_link_libraries(peacock_attempt_recovery_tests PRIVATE peacock_core)
+    target_compile_options(peacock_attempt_recovery_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME attempt_recovery COMMAND peacock_attempt_recovery_tests)
 endif()

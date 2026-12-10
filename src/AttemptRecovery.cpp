@@ -1,0 +1,210 @@
+/**
+ * @file AttemptRecovery.cpp
+ * @brief Implementation of peacock::recoverAttempt and its parsers.
+ */
+#include "Peacock/AttemptRecovery.hpp"
+
+#include <charconv>
+#include <cstddef>
+#include <fstream>
+#include <iterator>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace peacock {
+
+namespace {
+
+constexpr std::string_view kVersion = "v1";
+constexpr const char* kIdentityFile = "identity";
+constexpr const char* kExitCodeFile = "exitcode";
+
+/**
+ * @brief Index of the starttime among the fields that follow `comm` in /proc/<pid>/stat.
+ *
+ * Field 3 (state) is index 0 here, so field 22 (starttime) is index 19.
+ */
+constexpr std::size_t kStartTimeIndexAfterComm = 19;
+
+/**
+ * @brief Removes trailing CR and LF characters from a file content.
+ * @param text Text to trim in place.
+ */
+void trimLineEnd(std::string& text) {
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+    }
+}
+
+/**
+ * @brief Splits a string on single spaces, keeping empty fields.
+ * @param text Text to split.
+ * @return The fields in order.
+ */
+std::vector<std::string_view> splitSpaces(std::string_view text) {
+    std::vector<std::string_view> fields;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t end = text.find(' ', start);
+        fields.push_back(text.substr(start, end == std::string_view::npos ? end : end - start));
+        if (end == std::string_view::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return fields;
+}
+
+/**
+ * @brief Parses a whole string as a signed integer.
+ * @param text Text to parse; must be consumed entirely.
+ * @return The value, or nothing.
+ */
+std::optional<std::int64_t> parseSigned(std::string_view text) {
+    std::int64_t value = 0;
+    const auto* last = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), last, value);
+    if (ec != std::errc{} || ptr != last) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+/**
+ * @brief Parses a whole string as an unsigned integer.
+ * @param text Text to parse; must be consumed entirely.
+ * @return The value, or nothing.
+ */
+std::optional<std::uint64_t> parseUnsigned(std::string_view text) {
+    std::uint64_t value = 0;
+    const auto* last = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), last, value);
+    if (ec != std::errc{} || ptr != last) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+/**
+ * @brief Reads a whole file.
+ * @param path File to read.
+ * @return The content, or nothing if the file does not exist. A file that exists
+ *         but cannot be opened yields an empty string, which fails to parse and
+ *         is therefore reported as Corrupt by the caller.
+ */
+std::optional<std::string> readFile(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        return std::nullopt;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return std::string{};
+    }
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+std::optional<std::uint64_t> linuxProcessStartTime(std::int64_t pid) {
+    if (pid <= 0) {
+        return std::nullopt;
+    }
+    std::ifstream in("/proc/" + std::to_string(pid) + "/stat");
+    if (!in) {
+        return std::nullopt;
+    }
+    std::string line((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    // comm is wrapped in parentheses and may contain spaces or parentheses itself,
+    // so the fields that follow start after the last ')'.
+    const std::size_t close = line.rfind(')');
+    if (close == std::string::npos || close + 2 > line.size()) {
+        return std::nullopt;
+    }
+    const auto fields = splitSpaces(std::string_view(line).substr(close + 2));
+    if (fields.size() <= kStartTimeIndexAfterComm) {
+        return std::nullopt;
+    }
+    return parseUnsigned(fields[kStartTimeIndexAfterComm]);
+}
+
+std::expected<ProcessIdentity, std::string> parseIdentity(const std::string& text) {
+    std::string line = text;
+    trimLineEnd(line);
+    const auto fields = splitSpaces(line);
+    if (fields.size() != 3) {
+        return std::unexpected("identity must have 3 fields");
+    }
+    if (fields[0] != kVersion) {
+        return std::unexpected("unknown identity version");
+    }
+    const auto pid = parseSigned(fields[1]);
+    if (!pid || *pid <= 0) {
+        return std::unexpected("identity pid must be a positive integer");
+    }
+    const auto start = parseUnsigned(fields[2]);
+    if (!start) {
+        return std::unexpected("identity starttime must be an unsigned integer");
+    }
+    return ProcessIdentity{*pid, *start};
+}
+
+std::expected<ExitRecord, std::string> parseExitCode(const std::string& text) {
+    std::string line = text;
+    trimLineEnd(line);
+    const auto fields = splitSpaces(line);
+    if (fields.size() != 3) {
+        return std::unexpected("exitcode must have 3 fields");
+    }
+    if (fields[0] != kVersion) {
+        return std::unexpected("unknown exitcode version");
+    }
+    const auto code = parseSigned(fields[1]);
+    if (!code || *code < INT32_MIN || *code > INT32_MAX) {
+        return std::unexpected("exitcode must be a 32-bit integer");
+    }
+    ExitReason reason{};
+    if (fields[2] == "EXITED") {
+        reason = ExitReason::Exited;
+    } else if (fields[2] == "KILLED_BY_REQUEST") {
+        reason = ExitReason::KilledByRequest;
+    } else if (fields[2] == "SIGNALED") {
+        reason = ExitReason::Signaled;
+    } else {
+        return std::unexpected("unknown exit reason");
+    }
+    return ExitRecord{static_cast<int>(*code), reason};
+}
+
+Recovery recoverAttempt(const std::filesystem::path& attemptDir, const ProcessProbe& probe) {
+    // 1. A valid exitcode settles the attempt. It is written last, atomically.
+    if (const auto exitText = readFile(attemptDir / kExitCodeFile)) {
+        auto exitRecord = parseExitCode(*exitText);
+        if (!exitRecord) {
+            return Recovery{RecoveryOutcome::Corrupt, std::nullopt, std::nullopt,
+                            "exitcode: " + exitRecord.error()};
+        }
+        return Recovery{RecoveryOutcome::Terminated, *exitRecord, std::nullopt, {}};
+    }
+
+    // 2-4. Without exitcode, the identity decides.
+    const auto identityText = readFile(attemptDir / kIdentityFile);
+    if (!identityText) {
+        return Recovery{RecoveryOutcome::NotStarted, std::nullopt, std::nullopt, {}};
+    }
+    const auto identity = parseIdentity(*identityText);
+    if (!identity) {
+        return Recovery{RecoveryOutcome::Corrupt, std::nullopt, std::nullopt,
+                        "identity: " + identity.error()};
+    }
+
+    // A live pid with a different start time is a recycled pid: not our process.
+    const auto liveStart = probe(identity->pid);
+    if (liveStart && *liveStart == identity->startTime) {
+        return Recovery{RecoveryOutcome::Running, std::nullopt, *identity, {}};
+    }
+    return Recovery{RecoveryOutcome::NotConfirmed, std::nullopt, *identity, {}};
+}
+
+}  // namespace peacock
