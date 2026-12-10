@@ -10,11 +10,14 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Escape dei payload su una sola riga.
 - [x] Test unitari: 37 controlli, passati con GCC 13.3 (Debug `-Werror`, ASan + UBSan).
 - [x] Submodule TK4CPP in `3rdParty/tk4cpp`.
+- [x] Agente `peacock_agent` con `GET /health`, build con `-Werror`.
 
 ## Prossimi passi (agente, prototipo Linux)
 
-- [ ] Decidere la libreria HTTP per l'agente. TK4CPP non ha un modulo HTTP; il documento di design cita `httplib`. Da aggiungere come dipendenza esterna o come submodule in `3rdParty/`.
-- [ ] Endpoint `/health` con stato `UP` / `DRAINING`.
+- [x] Libreria HTTP: cpp-httplib v0.70.0 come submodule in `3rdParty/cpp-httplib`.
+- [x] Endpoint `/health` con stato `UP`, verificato con curl (200, JSON corretto).
+- [ ] Stato `DRAINING` in `/health` durante lo shutdown.
+- [ ] TLS obbligatorio (OpenSSL): oggi l'agente è solo HTTP su `127.0.0.1`.
 - [ ] Comando `startRun` idempotente sul `attemptId`, con lock di avvio `mkdir` nella cartella del tentativo.
 - [ ] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato.
 - [ ] Ricostruzione dello stato dai file dei wrapper dopo un riavvio dell'agente.

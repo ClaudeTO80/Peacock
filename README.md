@@ -12,6 +12,9 @@ Questa versione contiene solo il primo componente del design:
 - `peacock::EventLog` — log di eventi persistente, append-only, con numeri di sequenza
   `seq` e acknowledgement. Un evento viene rimosso dal file solo dopo l'ack del
   dispatcher, così un evento non si perde dopo un crash o una caduta di rete.
+- `peacock_agent` — agente minimale con l'endpoint `GET /health`, che risponde
+  `{"state":"UP","version":"0.1.0"}`. Ascolta solo su `127.0.0.1`. Non ha ancora TLS,
+  JWT, `startRun` né invio di eventi.
 
 Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.
 
@@ -20,6 +23,8 @@ Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.
 - Compilatore con supporto C++23 e `std::expected` (verificato con GCC 13.3).
 - CMake ≥ 3.23.
 - Ninja (consigliato).
+- [cpp-httplib](https://github.com/yhirose/cpp-httplib) v0.70.0, incluso come submodule in
+  `3rdParty/cpp-httplib` e usato dall'agente.
 - [TK4CPP](https://github.com/ClaudeTO80/tk4cpp), incluso come submodule in
   `3rdParty/tk4cpp`. **Non ancora usato dal codice di questa versione**: l'integrazione
   con i moduli Process, JWT, JSON e Zip arriverà con i componenti successivi.
@@ -45,6 +50,14 @@ Opzioni:
 | Opzione | Default | Effetto |
 |---|---|---|
 | `PEACOCK_BUILD_TESTS` | `ON` | Compila i test unitari. |
+| `PEACOCK_BUILD_AGENT` | `ON` | Compila l'agente `peacock_agent`. |
+
+Esecuzione dell'agente:
+
+```sh
+./build/peacock_agent 8080     # porta opzionale, default 8080
+curl http://127.0.0.1:8080/health
+```
 
 ## Verifiche eseguite
 
@@ -52,6 +65,7 @@ Opzioni:
 |---|---|
 | GCC 13.3, Debug, `-Werror`, Ninja | build OK, 0 warning; `event_log`: 37 controlli, 0 falliti |
 | GCC 13.3, Debug, AddressSanitizer + UndefinedBehaviorSanitizer | 37 controlli, 0 falliti, nessun report |
+| Agente, Debug, `-Werror`: `GET /health` | 200 con `{"state":"UP","version":"0.1.0"}`; rotta sconosciuta 404; porta 0 e porta non numerica: uscita 2 |
 
 Non verificato: Clang, Windows, macOS, installazione del pacchetto (`find_package`) —
 le regole di installazione non sono ancora scritte.
@@ -61,8 +75,11 @@ le regole di installazione non sono ancora scritte.
 ```
 include/Peacock/EventLog.hpp   interfaccia pubblica
 src/EventLog.cpp               implementazione
+src/agent/main.cpp             agente (endpoint /health)
 tests/event_log_test.cpp       test unitari (harness minimale, senza dipendenze)
-3rdParty/tk4cpp                submodule TK4CPP (sola lettura, non modificare)
+docs/                          documento di design
+3rdParty/cpp-httplib           submodule, tag v0.70.0
+3rdParty/tk4cpp                submodule TK4CPP (non modificare)
 ```
 
 ## Licenza
