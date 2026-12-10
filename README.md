@@ -12,9 +12,10 @@ Questa versione contiene solo il primo componente del design:
 - `peacock::EventLog` — log di eventi persistente, append-only, con numeri di sequenza
   `seq` e acknowledgement. Un evento viene rimosso dal file solo dopo l'ack del
   dispatcher, così un evento non si perde dopo un crash o una caduta di rete.
-- `peacock_agent` — agente minimale con l'endpoint `GET /health`, che risponde
-  `{"state":"UP","version":"0.1.0"}`. Ascolta solo su `127.0.0.1`. Non ha ancora TLS,
-  JWT, `startRun` né invio di eventi.
+- `peacock_agent` — agente minimale con l'endpoint `GET /health` in HTTPS, che risponde
+  `{"state":"UP","version":"0.1.0"}` e, dopo SIGINT/SIGTERM, `DRAINING` per 2 s. Ascolta
+  solo su `127.0.0.1` e richiede certificato e chiave. Non ha ancora JWT, `startRun` né
+  invio di eventi.
 
 Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.
 
@@ -55,8 +56,9 @@ Opzioni:
 Esecuzione dell'agente:
 
 ```sh
-./build/peacock_agent 8080     # porta opzionale, default 8080
-curl http://127.0.0.1:8080/health
+# TLS obbligatorio: certificato e chiave PEM. La porta è opzionale, default 8080.
+./build/peacock_agent 8080 --cert cert.pem --key key.pem
+curl --cacert cert.pem https://127.0.0.1:8080/health
 ```
 
 ## Verifiche eseguite

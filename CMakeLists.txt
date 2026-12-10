@@ -13,6 +13,8 @@ option(PEACOCK_BUILD_TESTS "Build the Peacock unit tests" ON)
 option(PEACOCK_BUILD_AGENT "Build the Peacock agent executable" ON)
 
 # Third-party: cpp-httplib (header-only HTTP server/client), pinned as a submodule.
+# The agent is TLS-only, so configuration fails if OpenSSL is not found.
+set(HTTPLIB_REQUIRE_OPENSSL ON CACHE BOOL "" FORCE)
 set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
 set(HTTPLIB_TEST OFF CACHE BOOL "" FORCE)
 set(HTTPLIB_COMPILE OFF CACHE BOOL "" FORCE)

@@ -2,12 +2,13 @@
  * @file main.cpp
  * @brief Entry point of the Peacock agent prototype.
  *
- * Serves the liveness endpoint `GET /health`, which the dispatcher polls to
- * decide whether this machine is reachable. On SIGINT or SIGTERM the agent
- * enters the `DRAINING` state: it keeps answering `/health` with that state
- * for a short grace window, so the dispatcher can see the announced shutdown,
- * then closes the listener. Run states and the event log are added in later
- * versions.
+ * Serves the liveness endpoint `GET /health` over TLS, which the dispatcher
+ * polls to decide whether this machine is reachable. TLS is mandatory: the
+ * agent refuses to start without a certificate and private key. On SIGINT or
+ * SIGTERM the agent enters the `DRAINING` state: it keeps answering `/health`
+ * with that state for a short grace window, so the dispatcher can see the
+ * announced shutdown, then closes the listener. Run states and the event log
+ * are added in later versions.
  */
 #include <httplib.h>
 
@@ -39,6 +40,15 @@ volatile std::sig_atomic_t g_shutdownRequested = 0;
 std::atomic<bool> g_draining{false};
 
 /**
+ * @brief Command-line settings of the agent.
+ */
+struct Options {
+    int port = kDefaultPort;   ///< TCP port on 127.0.0.1.
+    std::string certPath;      ///< PEM certificate; required.
+    std::string keyPath;       ///< PEM private key; required.
+};
+
+/**
  * @brief Records that a termination signal was received.
  * @param signal Signal number (unused; both SIGINT and SIGTERM mean shutdown).
  */
@@ -47,20 +57,46 @@ void onShutdownSignal(int /*signal*/) {
 }
 
 /**
- * @brief Parses the optional port argument.
- * @param arg Text passed on the command line, may be null.
+ * @brief Parses a port number.
+ * @param arg Text to parse.
  * @return A port in 1..65535, or -1 if the text is not a valid port.
  */
 int parsePort(const char* arg) {
-    if (arg == nullptr) {
-        return kDefaultPort;
-    }
     char* end = nullptr;
     const long value = std::strtol(arg, &end, 10);
     if (end == arg || *end != '\0' || value < 1 || value > 65535) {
         return -1;
     }
     return static_cast<int>(value);
+}
+
+/**
+ * @brief Parses `[port] --cert FILE --key FILE`.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @param out Receives the parsed options on success.
+ * @return true if the arguments are valid and both TLS files are given.
+ */
+bool parseArgs(int argc, char** argv, Options& out) {
+    bool portSeen = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--cert" || arg == "--key") {
+            if (i + 1 >= argc) {
+                return false;
+            }
+            (arg == "--cert" ? out.certPath : out.keyPath) = argv[++i];
+        } else if (!portSeen) {
+            out.port = parsePort(argv[i]);
+            if (out.port < 0) {
+                return false;
+            }
+            portSeen = true;
+        } else {
+            return false;
+        }
+    }
+    return !out.certPath.empty() && !out.keyPath.empty();
 }
 
 /**
@@ -74,22 +110,32 @@ const char* currentState() {
 }  // namespace
 
 /**
- * @brief Starts the agent HTTP server and runs it until a termination signal.
+ * @brief Starts the agent HTTPS server and runs it until a termination signal.
  *
- * Usage: `peacock_agent [port]`. The server listens on 127.0.0.1 only.
+ * Usage: `peacock_agent [port] --cert CERT.pem --key KEY.pem`. The server
+ * listens on 127.0.0.1 only and always uses TLS.
  *
  * @param argc Argument count.
- * @param argv Argument vector; argv[1] is an optional port.
- * @return 0 on normal shutdown, 2 on invalid arguments, 1 if the port cannot be bound.
+ * @param argv Argument vector.
+ * @return 0 on normal shutdown, 2 on invalid arguments or unusable TLS files,
+ *         1 if the port cannot be bound.
  */
 int main(int argc, char** argv) {
-    const int port = parsePort(argc > 1 ? argv[1] : nullptr);
-    if (port < 0) {
-        std::fprintf(stderr, "usage: %s [port]\n", argv[0]);
+    Options options;
+    if (!parseArgs(argc, argv, options)) {
+        std::fprintf(stderr,
+                     "usage: %s [port] --cert CERT.pem --key KEY.pem (TLS is required)\n",
+                     argv[0]);
         return 2;
     }
 
-    httplib::Server server;
+    httplib::SSLServer server(options.certPath.c_str(), options.keyPath.c_str());
+    if (!server.is_valid()) {
+        std::fprintf(stderr, "cannot load certificate %s or key %s\n",
+                     options.certPath.c_str(), options.keyPath.c_str());
+        return 2;
+    }
+
     // cpp-httplib defaults to SO_REUSEPORT on Linux, which lets a second agent
     // bind a port already in use. SO_REUSEADDR keeps restarts working over
     // TIME_WAIT without allowing a second listener.
@@ -103,15 +149,16 @@ int main(int argc, char** argv) {
     });
 
     // Bind in the main thread so a busy port is reported as a startup error.
-    if (!server.bind_to_port(kDefaultHost, port)) {
-        std::fprintf(stderr, "cannot bind %s:%d\n", kDefaultHost, port);
+    if (!server.bind_to_port(kDefaultHost, options.port)) {
+        std::fprintf(stderr, "cannot bind %s:%d\n", kDefaultHost, options.port);
         return 1;
     }
 
     std::signal(SIGINT, onShutdownSignal);
     std::signal(SIGTERM, onShutdownSignal);
 
-    std::printf("peacock_agent %s listening on %s:%d\n", PEACOCK_VERSION, kDefaultHost, port);
+    std::printf("peacock_agent %s listening on https://%s:%d\n", PEACOCK_VERSION,
+                kDefaultHost, options.port);
     std::fflush(stdout);
 
     std::thread serving([&server] { server.listen_after_bind(); });

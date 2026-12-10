@@ -18,7 +18,7 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Endpoint `/health` con stato `UP`, verificato con curl (200, JSON corretto).
 - [x] Stato `DRAINING` in `/health` durante lo shutdown: su SIGINT/SIGTERM `/health` risponde `DRAINING` per 2 s (valore iniziale, da calibrare), poi il listener si chiude.
 - [x] Rifiuto di bind su porta occupata: cpp-httplib imposta `SO_REUSEPORT` su Linux e faceva partire due istanze sulla stessa porta. Ora `SO_REUSEADDR` via `set_socket_options`, e la seconda istanza esce con codice 1 (`cannot bind`); riavvio sulla stessa porta verificato.
-- [ ] TLS obbligatorio (OpenSSL): oggi l'agente è solo HTTP su `127.0.0.1`.
+- [x] TLS obbligatorio (OpenSSL): l'agente parte solo con `--cert` e `--key` (`SSLServer`), `HTTPLIB_REQUIRE_OPENSSL=ON`; HTTP in chiaro non riceve risposta. Verificato con certificato autofirmato di test.
 - [ ] Comando `startRun` idempotente sul `attemptId`, con lock di avvio `mkdir` nella cartella del tentativo.
 - [ ] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato.
 - [ ] Ricostruzione dello stato dai file dei wrapper dopo un riavvio dell'agente.
