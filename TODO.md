@@ -20,7 +20,7 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Rifiuto di bind su porta occupata: cpp-httplib imposta `SO_REUSEPORT` su Linux e faceva partire due istanze sulla stessa porta. Ora `SO_REUSEADDR` via `set_socket_options`, e la seconda istanza esce con codice 1 (`cannot bind`); riavvio sulla stessa porta verificato.
 - [x] TLS obbligatorio (OpenSSL): l'agente parte solo con `--cert` e `--key` (`SSLServer`), `HTTPLIB_REQUIRE_OPENSSL=ON`; HTTP in chiaro non riceve risposta. Verificato con certificato autofirmato di test.
 - [x] Ammissione dei run idempotente sul `attemptId` (`POST /runs/{attemptId}/start`): lock di avvio `mkdir` nella cartella del tentativo, stato `ACCEPTED` persistito; un secondo comando risponde con lo stato esistente (200), un lock senza stato risponde 409, un id non valido 400. Verificato con 20 richieste concorrenti: un solo run ammesso.
-- [ ] Lancio del processo tramite il wrapper distaccato: dipende dal modulo Process (estensioni P0 e `ProcessPosix.cpp`). Oggi l'ammissione non avvia nulla.
+- [x] Lancio del processo tramite il wrapper distaccato: `peacock_wrapper` possiede il job con `TK4CPP::Process`, l'agente lo avvia con `start_detached`, la richiesta di start è `{"command",...}` o `{"template",...}`. Verificato end-to-end con job reali (exit code, stdout, template con `inputArgs`). Un lancio fallito passa a `START_FAIL`. Limiti: output dei job su file senza limite di dimensione.
 - [ ] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato.
 - [x] Lock senza stato visibile come `ORPHANED_START` dopo timeout (`--orphan-timeout`, default 60 s, da calibrare); `GET /runs` elenca i tentativi. L'agente non sostituisce mai un orfano; lo sblocco richiede la dichiarazione dell'operatore.
 - [x] Documento a parte sul formato dei file del wrapper (`docs/Peacock-wrapper-formato-file.md`), in stato di proposta da rivedere prima del codice.
@@ -30,12 +30,17 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [ ] Invio al centrale dei cambi di stato (oggi lo stato resta solo sul nodo agente).
 - [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
 
-## Dipendenze da TK4CPP (da verificare nel codice)
+## Dipendenze da TK4CPP
 
-- [ ] Modulo `JWT`: supporta solo HS256 (da `CLAUDE.md` di TK4CPP). Verificare se esiste una denylist di `jti`. Se manca, va implementata.
-- [ ] Modulo `Process`: verificare l'implementazione di `ProcessPosix.cpp` e le estensioni P0 indicate nel documento (`identity()`, `resource_usage()`, `child_exited()`, `killed_by_request`).
-- [ ] Modulo `Zip`: confermare che usa libzip (non miniz, come riportato in una nota precedente) e testare zip64 con un file da 5 GB.
-- [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi.
+Submodule fissato a `2147923` (su `main` di TK4CPP, verificato). Il ramo `feature/process-peacock-integration`
+non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cpp`, `src/wrapper/main.cpp` e `src/JobSpec.cpp`.
+
+- [x] Modulo `Process`: su `2147923` esistono `identity()`, `probe_identity()`, `resource_usage()`, `child_exited()` e `ExitStatus::killed_by_request` (verificato nei sorgenti; usato dal wrapper e dall'agente).
+- [x] Modulo `Process`: usato da `peacock_wrapper` e da `start_detached` dell'agente; verificati exit code, stdout e cancel marker con processi reali. Non verificati: job con molto output, processi con figli, Windows.
+- [ ] Modulo `JWT`: su `2147923` supporta solo HS256 e non scrive né controlla `jti`. Manca una denylist di revoca: va implementata in TK4CPP prima dell'uso in Peacock.
+- [x] Modulo `Zip`: usa libzip (`find_package(libzip 1.11)` o vendored), non miniz. Il riferimento a miniz nelle note precedenti è errato.
+- [ ] Modulo `Zip`: testare zip64 con un file da 5 GB.
+- [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi (JSONCPP, PICOJSON o NLOHMANN).
 
 ## Dispatcher
 
@@ -57,6 +62,10 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [ ] Gestore di licenze (FlexLM, RLM, Sentinel) e punto del checkout.
 - [ ] Shell dei comandi remoti su Windows: PowerShell o `cmd`.
 - [ ] Rapporto con JobRunner: sostituto, livello superiore o progetto separato.
+- [x] Stato `START_FAIL` per un lancio fallito: se il job non risulta avviato entro 5 s il tentativo passa a `START_FAIL`; un retry sullo stesso `attemptId` ritorna `START_FAIL` senza rilanciare. Da approvare nel documento di design.
+- [x] Endpoint `POST /runs/{attemptId}/cancel` per job `ACCEPTED` o `RUNNING`: scrive `cancel_requested`, il wrapper termina il job con `KILLED_BY_REQUEST`. `409` per stati terminali, `404` per id inesistenti. Il caso "cancel prima di `identity`" non ha test automatici.
+- [ ] Coda dei job: oggi ogni richiesta valida viene lanciata subito. Il dispatcher dovrà gestire la coda: un job "in coda" non ha ancora un processo.
+- [ ] Escape per `{`/`}` letterali nei template (oggi non esiste).
 
 ## Qualità e rilascio
 

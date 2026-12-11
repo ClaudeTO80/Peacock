@@ -1,0 +1,129 @@
+/**
+ * @file job_spec_test.cpp
+ * @brief Unit tests for peacock::parseJobRequest(). Uses a minimal harness.
+ */
+#include "Peacock/JobSpec.hpp"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        ++g_checks;                                                                      \
+        if (!(cond)) {                                                                   \
+            ++g_failures;                                                                \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                                \
+    } while (0)
+
+/**
+ * @brief Creates the templates directory used by the tests and returns its path.
+ * @details Templates: `sim/1` (valid, accepts input args), `sim/2` (unknown member), `sim/3` (undeclared
+ *          placeholder), `prog/1` (placeholder in command), `wd/1` (placeholder in workdir), `fixed/1`
+ *          (input args not allowed).
+ */
+std::filesystem::path makeTemplates() {
+    const auto root = std::filesystem::temp_directory_path() / "peacock_job_spec_test";
+    std::filesystem::remove_all(root);
+    for (const char* dir : {"sim", "prog", "wd", "fixed"}) {
+        std::filesystem::create_directories(root / dir);
+    }
+    std::ofstream(root / "sim" / "1.json")
+        << R"({"command":"/usr/bin/solver","args":["--mesh","{mesh}","--threads","{threads}"],)"
+        << R"("workdir":"/tmp","options":{"mesh":"coarse","threads":"4"},"allowInputArgs":true})";
+    std::ofstream(root / "sim" / "2.json")
+        << R"({"command":"/usr/bin/solver","args":[],"extra":true})";
+    std::ofstream(root / "sim" / "3.json") << R"({"command":"/bin/echo","args":["{unknown}"]})";
+    std::ofstream(root / "prog" / "1.json") << R"({"command":"/bin/{prog}","args":[],"options":{"prog":"rm"}})";
+    std::ofstream(root / "wd" / "1.json")
+        << R"({"command":"/bin/true","args":[],"workdir":"/tmp/{dir}","options":{"dir":"x"}})";
+    std::ofstream(root / "fixed" / "1.json") << R"({"command":"/bin/true","args":["--fixed"]})";
+    return root;
+}
+
+/** @brief Returns true when the request is accepted. */
+bool accepted(const std::string& body, const std::filesystem::path& templates) {
+    return peacock::parseJobRequest(body, templates).has_value();
+}
+
+}  // namespace
+
+int main() {
+    const auto templates = makeTemplates();
+
+    // Direct commands are not accepted in any form.
+    CHECK(!accepted(R"({"command":"/bin/echo","args":["a"]})", templates));
+    CHECK(!accepted(R"({"command":"/bin/true","workdir":"/tmp"})", templates));
+    CHECK(!accepted(R"({"args":["a"]})", templates));
+    CHECK(!accepted(R"({"command":"/bin/true","template":{"name":"sim","version":"1"}})", templates));
+
+    // Template form: defaults, overrides and input arguments.
+    {
+        const auto spec = peacock::parseJobRequest(
+            R"({"template":{"name":"sim","version":"1","inputArgs":["in.dat"]}})", templates);
+        CHECK(spec.has_value());
+        if (spec) {
+            CHECK(spec->command == "/usr/bin/solver");
+            CHECK((spec->args == std::vector<std::string>{"--mesh", "coarse", "--threads", "4", "in.dat"}));
+            CHECK(spec->workdir == "/tmp");
+        }
+    }
+    {
+        const auto spec = peacock::parseJobRequest(
+            R"({"template":{"name":"sim","version":"1","options":{"mesh":"fine"}}})", templates);
+        CHECK(spec.has_value());
+        if (spec) {
+            CHECK((spec->args == std::vector<std::string>{"--mesh", "fine", "--threads", "4"}));
+        }
+    }
+    {
+        // A template that sets no workdir yields an empty one: the attempt directory is used.
+        const auto spec = peacock::parseJobRequest(R"({"template":{"name":"fixed","version":"1"}})", templates);
+        CHECK(spec.has_value());
+        if (spec) {
+            CHECK(spec->workdir.empty());
+            CHECK((spec->args == std::vector<std::string>{"--fixed"}));
+        }
+    }
+
+    // Template reference errors.
+    CHECK(!accepted(R"({"template":{"name":"sim","version":"1","options":{"nope":"x"}}})", templates));
+    CHECK(!accepted(R"({"template":{"name":"sim","version":"9"}})", templates));
+    CHECK(!accepted(R"({"template":{"name":"../sim","version":"1"}})", templates));
+    CHECK(!accepted(R"({"template":{"name":".hidden","version":"1"}})", templates));
+    CHECK(!accepted(R"({"template":{"name":"sim"}})", templates));
+    CHECK(!accepted(R"({"template":{"name":"sim","version":"1","extra":1}})", templates));
+    // A request cannot set the working directory, whatever the template allows.
+    CHECK(!accepted(R"({"template":{"name":"sim","version":"1","workdir":"/etc"}})", templates));
+
+    // Template file errors.
+    CHECK(!accepted(R"({"template":{"name":"sim","version":"2"}})", templates));   // unknown member
+    CHECK(!accepted(R"({"template":{"name":"sim","version":"3"}})", templates));   // undeclared placeholder
+    CHECK(!accepted(R"({"template":{"name":"prog","version":"1"}})", templates));  // placeholder in command
+    CHECK(!accepted(R"({"template":{"name":"wd","version":"1"}})", templates));    // placeholder in workdir
+
+    // Option values and input arguments cannot inject flags or NUL bytes.
+    CHECK(!accepted(R"({"template":{"name":"sim","version":"1","options":{"mesh":"-rf"}}})", templates));
+    CHECK(!accepted(R"({"template":{"name":"sim","version":"1","inputArgs":["-rf"]}})", templates));
+    CHECK(!accepted(R"({"template":{"name":"sim","version":"1","options":{"mesh":"a\u0000b"}}})", templates));
+
+    // Input arguments only when the template allows them.
+    CHECK(!accepted(R"({"template":{"name":"fixed","version":"1","inputArgs":["in.dat"]}})", templates));
+
+    // Malformed bodies.
+    CHECK(!accepted("not json", templates));
+    CHECK(!accepted(R"(["template"])", templates));
+    CHECK(!accepted("", templates));
+
+    std::filesystem::remove_all(templates);
+    std::printf("job_spec: %d checks, %d failed\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

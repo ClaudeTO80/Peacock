@@ -1,9 +1,15 @@
 # Peacock: formato dei file del wrapper
 
-Stato: **approvato** il 2026-12-11 come formato dei file. Implementata la sola
-lettura e ricostruzione (`AttemptRecovery`); il wrapper che scrive i file non esiste ancora. Il wrapper dipende dalle estensioni P0 del modulo
-`Process` di TK4CPP (`identity()`, `killed_by_request`, `resource_usage()`,
-`child_exited()`), ancora da scrivere.
+Stato: **approvato** il 2026-12-11 come formato dei file. Implementati la lettura e la
+ricostruzione (`AttemptRecovery`) e il wrapper che scrive `identity`, `exitcode` e rispetta
+`cancel_requested` (`src/wrapper/main.cpp`, con `TK4CPP::Process`). Il wrapper usa `identity()` e
+`killed_by_request` del modulo Process; `resource_usage()` non è ancora scritto su file.
+Il lancio è avviato dall'agente con `TK4CPP::Process::start_detached`.
+
+File aggiuntivi, di sola diagnostica o di output, non letti dalla ricostruzione: `stdout.log` e
+`stderr.log` (output del job), `wrapper.log` (stderr del wrapper, scritto dall'agente).
+Un lancio fallito non scrive né `identity` né `exitcode`: l'agente lo chiude con lo stato
+`START_FAIL` nel file `state`, che la ricostruzione non sovrascrive (il tentativo non ha `identity`).
 
 Riferimenti: `docs/Peacock-riepilogo-decisioni.md`, sezioni 2 (wrapper distaccato),
 6 (liveness, terminazione confermata) e 3 (stato e comunicazione).

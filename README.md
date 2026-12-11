@@ -2,40 +2,103 @@
 
 Dispatcher centrale per l'esecuzione di run su più macchine di lavoro, scritto in C++23.
 
-**Versione:** 0.1.0 (prototipo iniziale)
+**Versione:** 0.1.0 (prototipo)
 
 ## Stato attuale
 
-Il progetto è nella prima fase. Il dispatcher e l'agente non sono ancora implementati.
-Questa versione contiene solo il primo componente del design:
+Il progetto è nella fase di prototipo. Sul singolo nodo sono implementati l'agente, la
+persistenza dello stato dei run e il lancio dei job tramite un wrapper distaccato; il
+dispatcher centrale non è ancora implementato.
+
+Componenti presenti:
 
 - `peacock::EventLog` — log di eventi persistente, append-only, con numeri di sequenza
   `seq` e acknowledgement. Un evento viene rimosso dal file solo dopo l'ack del
   dispatcher, così un evento non si perde dopo un crash o una caduta di rete.
-- `peacock_agent` — agente minimale con l'endpoint `GET /health` in HTTPS, che risponde
-  `{"state":"UP","version":"0.1.0"}` e, dopo SIGINT/SIGTERM, `DRAINING` per 2 s. Ascolta
-  solo su `127.0.0.1` e richiede certificato e chiave. `POST /runs/{attemptId}/start` ammette un
-  run in modo idempotente; `GET /runs` elenca i tentativi, con `ORPHANED_START` per i lock senza
-  stato più vecchi di `--orphan-timeout`. Il lancio del processo non è ancora implementato. Non ha ancora JWT né
-  invio di eventi.
+- `peacock::RunRegistry` — stato dei tentativi (`attemptId`) con ammissione idempotente:
+  lock di avvio `mkdir` nella cartella del tentativo e stato `ACCEPTED` persistito.
+- `peacock::parseJobRequest` — interpreta il body della richiesta di start. Accetta solo
+  template letti da file JSON (vedi sotto): nessun comando arriva dalla richiesta.
+- `peacock_wrapper` — processo distaccato che possiede il job tramite `TK4CPP::Process`:
+  scrive `identity`, attende il job, rileva il marcatore `cancel_requested` e scrive
+  `exitcode` in modo atomico. Il formato dei file è in `docs/Peacock-wrapper-formato-file.md`.
+- `peacock::recoverAttempt` e `reconcileRuns` — ricostruiscono lo stato dei tentativi dai
+  file del wrapper. Stati possibili: `RUNNING`, `TERMINATED` (finale), `NOT_CONFIRMED`, `CORRUPT`.
+- `peacock_agent` — agente HTTPS che ascolta solo su `127.0.0.1`:
+  - `GET /health` → `UP`, oppure `DRAINING` per 2 s dopo SIGINT/SIGTERM;
+  - `POST /runs/{attemptId}/start` → valida il body, ammette il tentativo in modo idempotente
+    e avvia il wrapper. Risposta `202` alla prima ammissione, `200` alle successive (il job
+    non viene rilanciato). Se il job non risulta avviato entro 5 s, il tentativo passa a
+    `START_FAIL` e la risposta è `500`;
+  - `POST /runs/{attemptId}/cancel` → annulla un job in stato `ACCEPTED` o `RUNNING`: scrive il
+    marcatore `cancel_requested`, il wrapper termina il job e lo stato diventa `TERMINATED` con
+    `KILLED_BY_REQUEST`. Risposta `202`; `409` se il job è già terminato, in `START_FAIL` o senza
+    stato; `404` se il tentativo non esiste;
+  - `GET /runs` → elenco dei tentativi, con `ORPHANED_START` per i lock senza stato più
+    vecchi di `--orphan-timeout`;
+  - all'avvio riconcilia gli stati e un thread monitor li aggiorna ogni `--poll-ms`.
 
-- `peacock::recoverAttempt` e `reconcileRuns` — ricostruiscono lo stato dei tentativi dai file del
-  wrapper (`identity`, `exitcode`), secondo `docs/Peacock-wrapper-formato-file.md`. All'avvio
-  l'agente riscrive lo stato in `RUNNING`, `TERMINATED`, `NOT_CONFIRMED` o `CORRUPT`, e un
-  thread monitor lo aggiorna ogni `--poll-ms` (default 1000) mentre l'agente è in esecuzione.
+### Forma della richiesta di start
 
-Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.
+Una sola forma è accettata: il riferimento a un template.
+
+```json
+{"template": {"name": "sim", "version": "1", "options": {"mesh": "fine"}, "inputArgs": ["in.dat"]}}
+```
+
+Il template è il file `<templates-dir>/<name>/<version>.json`, scritto dall'operatore. Sono
+ammessi i membri `command`, `args`, `workdir` (opzionale, assoluto), `options` (valori di default)
+e `allowInputArgs` (booleano, default `false`). Nessun altro membro è accettato.
+
+Regole, pensate per impedire di sottomettere comandi non previsti:
+
+- Il programma (`command`) e la directory (`workdir`) vengono solo dal template. Un placeholder
+  in `command` o `workdir` fa rifiutare il template.
+- La richiesta può dare valori solo alle opzioni dichiarate nel template. Ogni `{chiave}` in `args`
+  è sostituito dal valore; un valore che inizia con `-` o contiene NUL è rifiutato.
+- `inputArgs` è accettato solo se il template ha `allowInputArgs: true`; ogni elemento non può
+  iniziare con `-`. Gli elementi vanno in coda agli argomenti senza sostituzioni.
+- Gli argomenti sono passati al programma come argv, mai attraverso una shell.
+- Non esiste un modo per scrivere un `{` o `}` letterale in un template.
+
+Il `workdir` assente nel template significa la cartella del tentativo. Una richiesta con membri
+sconosciuti, un template inesistente o una regola violata danno `400`, senza lasciare alcun lock.
+
+I file scritti per ogni tentativo sono in `<runs-dir>/<attemptId>/`:
+
+| File | Scritto da | Contenuto |
+|---|---|---|
+| `state` | agente | stato del tentativo |
+| `identity` | wrapper | `v1 <pid> <starttime>` del job |
+| `exitcode` | wrapper | `v1 <codice> <motivo>`, ultimo file scritto |
+| `stdout.log`, `stderr.log` | wrapper | output del job |
+| `wrapper.log` | agente (stderr del wrapper) | diagnostica del wrapper, non usata per lo stato |
+| `cancel_requested` | endpoint `cancel` | marcatore: il wrapper termina il job |
+
+Limiti noti:
+
+- Un job che non parte entro 5 s viene chiuso come `START_FAIL`. Se il wrapper impiega più di
+  5 s e il job parte dopo, il monitor riporta `RUNNING`: il tempo di conferma è una scelta da
+  calibrare.
+- Il cancel su un job appena ammesso, prima che il wrapper registri `identity`, è accettato; il
+  job viene avviato e subito terminato. Questo caso non è coperto da test automatici.
+- Non c'è ancora una coda: ogni richiesta valida viene lanciata subito.
+- Non c'è ancora autenticazione (JWT) né invio degli eventi al dispatcher.
+- Il design completo è in `docs/Peacock-riepilogo-decisioni.md`; le voci aperte sono in `TODO.md`.
 
 ## Dipendenze
 
 - Compilatore con supporto C++23 e `std::expected` (verificato con GCC 13.3).
 - CMake ≥ 3.23.
+- OpenSSL (obbligatorio: l'agente funziona solo in TLS).
 - Ninja (consigliato).
-- [cpp-httplib](https://github.com/yhirose/cpp-httplib) v0.70.0, incluso come submodule in
-  `3rdParty/cpp-httplib` e usato dall'agente.
-- [TK4CPP](https://github.com/ClaudeTO80/tk4cpp), incluso come submodule in
-  `3rdParty/tk4cpp`. **Non ancora usato dal codice di questa versione**: l'integrazione
-  con i moduli Process, JWT, JSON e Zip arriverà con i componenti successivi.
+- [cpp-httplib](https://github.com/yhirose/cpp-httplib) v0.70.0, submodule in
+  `3rdParty/cpp-httplib`, usato dall'agente.
+- [TK4CPP](https://github.com/ClaudeTO80/tk4cpp), submodule in `3rdParty/tk4cpp`, fissato al
+  commit `2147923` (su `main` di TK4CPP). Da questo repository si usano i moduli **Process**
+  (lancio dei job e del wrapper, identità dei processi) e **JSON** (parsing della richiesta, backend
+  picojson). Il backend picojson è nel sottomodule annidato: va inizializzato con
+  `git -C 3rdParty/tk4cpp submodule update --init 3rdParty/picojson`. Non modificare il submodule.
 
 ## Clone
 
@@ -43,6 +106,7 @@ Il design completo è in `docs/Peacock-riepilogo-decisioni.md`.
 git clone --recurse-submodules https://github.com/ClaudeTO80/Peacock
 # oppure, se il clone è già avvenuto senza submodule:
 git submodule update --init --recursive
+git -C 3rdParty/tk4cpp submodule update --init 3rdParty/picojson
 ```
 
 ## Build e test
@@ -57,40 +121,55 @@ Opzioni:
 
 | Opzione | Default | Effetto |
 |---|---|---|
-| `PEACOCK_BUILD_TESTS` | `ON` | Compila i test unitari. |
-| `PEACOCK_BUILD_AGENT` | `ON` | Compila l'agente `peacock_agent`. |
+| `PEACOCK_BUILD_TESTS` | `ON` | Compila i test unitari e lo smoke test del wrapper. |
+| `PEACOCK_BUILD_AGENT` | `ON` | Compila `peacock_agent` e `peacock_wrapper`. |
 
-Esecuzione dell'agente:
+Esecuzione dell'agente (TLS obbligatorio, certificato e chiave PEM; `peacock_wrapper` deve essere
+nella stessa cartella dell'agente):
 
 ```sh
-# TLS obbligatorio: certificato e chiave PEM. La porta è opzionale, default 8080.
-./build/peacock_agent 8080 --cert cert.pem --key key.pem [--runs-dir peacock-runs]
+./build/peacock_agent 8080 --cert cert.pem --key key.pem \
+    [--runs-dir peacock-runs] [--templates-dir peacock-templates] \
+    [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS]
 curl --cacert cert.pem https://127.0.0.1:8080/health
-curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/start   # 202 la prima volta, poi 200
+curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/start \
+     -H 'Content-Type: application/json' \
+     -d '{"template":{"name":"echo","version":"1","options":{"greeting":"ciao"}}}'   # 202, poi 200
+curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/cancel              # 202 se in corso
 ```
+
+Il certificato deve avere `127.0.0.1` come SAN per essere accettato da curl su quell'indirizzo
+(`-addext "subjectAltName=IP:127.0.0.1"` con `openssl req -x509`).
 
 ## Verifiche eseguite
 
+Verificato il 11 dicembre 2026 su GCC 13.3 (Ubuntu), sul ramo `feature/run-launch`.
+
 | Configurazione | Risultato |
 |---|---|
-| GCC 13.3, Debug, `-Werror`, Ninja | build OK, 0 warning; `event_log`: 37 controlli, 0 falliti; `run_registry`: 46 controlli, 0 falliti; `attempt_recovery`: 63 controlli, 0 falliti |
-| GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; tutti 0 falliti, nessun report |
-| GCC 13.3, ThreadSanitizer | `run_registry` (incluso test di 16 start concorrenti sullo stesso `attemptId`): 46 controlli, 0 falliti; agente con monitor di stato: 0 segnalazioni |
-| Agente, Debug, `-Werror`, HTTPS | `GET /health` 200 `UP`, poi `DRAINING` dopo SIGTERM e uscita 0; rotta sconosciuta 404; HTTP in chiaro senza risposta; `POST /runs/{attemptId}/start` 202, poi 200, 409 su lock senza stato, 400 su id non valido; 20 start concorrenti: una sola 202; porta occupata: uscita 1; argomenti non validi o certificato mancante: uscita 2 |
+| GCC 13.3, Debug, `-Werror`, Ninja | build OK; `ctest` 5/5 passati; `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; `job_spec`: 31; tutti 0 falliti; `wrapper_smoke`: 4 gruppi di controlli sul wrapper |
+| GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 5/5 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
+| GCC 13.3, ThreadSanitizer | non rieseguito su questo ramo; l'ultima esecuzione risale al ramo precedente |
+| Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL`; retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 
-Non verificato: Clang, Windows, macOS, installazione del pacchetto (`find_package`) —
-le regole di installazione non sono ancora scritte.
+Non verificato: Clang, Windows, macOS, installazione del pacchetto (`find_package`) — le regole
+di installazione non sono ancora scritte. Non verificato il comportamento di `start_detached` con
+un job che produce molto output (il test usa output di poche righe).
 
 ## Struttura
 
 ```
-include/Peacock/EventLog.hpp   interfaccia pubblica
-src/EventLog.cpp               implementazione
-src/agent/main.cpp             agente (endpoint /health)
-tests/event_log_test.cpp       test unitari (harness minimale, senza dipendenze)
-docs/                          documento di design
-3rdParty/cpp-httplib           submodule, tag v0.70.0
-3rdParty/tk4cpp                submodule TK4CPP (non modificare)
+include/Peacock/AtomicFile.hpp      scrittura atomica dei file di stato
+include/Peacock/AttemptRecovery.hpp ricostruzione dello stato dai file del wrapper
+include/Peacock/EventLog.hpp        log di eventi
+include/Peacock/JobSpec.hpp         parsing della richiesta di start (diretta o da template)
+include/Peacock/RunRegistry.hpp     registro dei tentativi, ammissione idempotente
+src/agent/main.cpp                  agente HTTPS
+src/wrapper/main.cpp                wrapper distaccato che possiede il job
+tests/                              test unitari (harness minimale) e smoke test del wrapper
+docs/                               documenti di design e formato dei file
+3rdParty/cpp-httplib                submodule, tag v0.70.0
+3rdParty/tk4cpp                     submodule TK4CPP (non modificare)
 ```
 
 ## Licenza
