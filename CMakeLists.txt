@@ -98,5 +98,9 @@ if(PEACOCK_BUILD_TESTS)
                  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_late_start.sh
                          $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>)
         set_tests_properties(agent_late_start PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME agent_responsive
+                 COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_responsive.sh
+                         $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>)
+        set_tests_properties(agent_responsive PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()

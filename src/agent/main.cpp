@@ -332,17 +332,28 @@ bool recordState(peacock::RunRegistry& registry, const std::string& attemptId, s
 }
 
 /**
- * @brief Launches the queued jobs that the scheduler selects now.
- * @details Caller holds g_queueMutex. Each launch waits for the job's identity, so the monitor
- *          is busy for at most the launch timeout per job.
+ * @brief A job the scheduler chose to launch: its state is ACCEPTED and its wrapper is not started yet.
  */
-void dispatchQueued(peacock::RunRegistry& registry, const std::filesystem::path& wrapperPath,
-                    const Options& options) {
+struct PendingLaunch {
+    std::string attemptId;               ///< Attempt to launch.
+    std::filesystem::path attemptDir;    ///< Directory of the attempt.
+    peacock::JobSpec job;                ///< Expanded job to run.
+};
+
+/**
+ * @brief Chooses the queued jobs to launch now and marks them ACCEPTED.
+ * @details Caller holds g_queueMutex. Only the choice and the state change happen here. The launches
+ *          run afterwards, without the lock, so that admission and cancel are never kept waiting for a
+ *          launch.
+ * @return The jobs to launch, in dispatch order.
+ */
+std::vector<PendingLaunch> planDispatch(peacock::RunRegistry& registry, const Options& options) {
+    std::vector<PendingLaunch> pending;
     const auto runs = registry.list();
     const auto memory = peacock::readMemoryInfo();
     if (!runs || !memory) {
         std::fprintf(stderr, "scheduler: cannot read runs or memory; nothing dispatched\n");
-        return;
+        return pending;
     }
 
     peacock::Capacity capacity;
@@ -383,15 +394,29 @@ void dispatchQueued(peacock::RunRegistry& registry, const std::filesystem::path&
                          marked.error().message.c_str());
             continue;
         }
-        const auto launched = launchWrapper(wrapperPath, std::filesystem::path(options.runsDir) / attemptId,
-                                            specs.at(attemptId).job);
+        pending.push_back({attemptId, std::filesystem::path(options.runsDir) / attemptId,
+                           specs.at(attemptId).job});
+    }
+    return pending;
+}
+
+/**
+ * @brief Starts the wrapper of each pending job. A job whose start fails is recorded as START_FAIL.
+ * @details Caller does NOT hold g_queueMutex. Each launch waits up to the launch timeout for the job's
+ *          identity, and that wait must not block /start or /cancel. Only the state write takes the lock.
+ */
+void runLaunches(peacock::RunRegistry& registry, const std::filesystem::path& wrapperPath,
+                 const std::vector<PendingLaunch>& pending) {
+    for (const PendingLaunch& launch : pending) {
+        const auto launched = launchWrapper(wrapperPath, launch.attemptDir, launch.job);
         if (!launched) {
-            std::fprintf(stderr, "scheduler: %s failed to start: %s\n", attemptId.c_str(),
+            std::fprintf(stderr, "scheduler: %s failed to start: %s\n", launch.attemptId.c_str(),
                          launched.error().c_str());
-            (void)recordState(registry, attemptId, "START_FAIL");
+            std::lock_guard<std::mutex> lock(g_queueMutex);
+            (void)recordState(registry, launch.attemptId, "START_FAIL");
             continue;
         }
-        std::printf("scheduler: started %s\n", attemptId.c_str());
+        std::printf("scheduler: started %s\n", launch.attemptId.c_str());
         std::fflush(stdout);
     }
 }
@@ -631,10 +656,12 @@ int main(int argc, char** argv) {
     // thread is the only writer of states after startup; the HTTP handlers only read
     // them and create new attempts.
     // Real-time state and scheduling: the monitor recomputes non-final attempts from their wrapper
-    // files, then starts the queued jobs that fit. It holds g_queueMutex for each pass, so admission
-    // and cancel never see a half-updated queue.
+    // files, then chooses the queued jobs that fit. It holds g_queueMutex only for the recomputation
+    // and the choice, so admission and cancel never see a half-updated queue. The launches run after
+    // the lock is released, because each one can take up to the launch timeout.
     std::thread monitor([&registry, &options, &wrapperPath] {
         while (!g_monitorStop.load()) {
+            std::vector<PendingLaunch> pending;
             {
                 std::lock_guard<std::mutex> lock(g_queueMutex);
                 const auto report = peacock::reconcileRuns(registry, peacock::linuxProcessStartTime);
@@ -644,8 +671,9 @@ int main(int argc, char** argv) {
                     std::printf("state monitor: %zu attempt(s) updated\n", report->updated);
                     std::fflush(stdout);
                 }
-                dispatchQueued(registry, wrapperPath, options);
+                pending = planDispatch(registry, options);
             }
+            runLaunches(registry, wrapperPath, pending);
             for (long waited = 0; waited < options.pollMilliseconds && !g_monitorStop.load();
                  waited += 50) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
