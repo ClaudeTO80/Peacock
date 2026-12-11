@@ -33,19 +33,24 @@ int g_checks = 0;
 std::filesystem::path makeTemplates() {
     const auto root = std::filesystem::temp_directory_path() / "peacock_job_spec_test";
     std::filesystem::remove_all(root);
-    for (const char* dir : {"sim", "prog", "wd", "fixed"}) {
+    for (const char* dir : {"sim", "prog", "wd", "fixed", "ram"}) {
         std::filesystem::create_directories(root / dir);
     }
     std::ofstream(root / "sim" / "1.json")
         << R"({"command":"/usr/bin/solver","args":["--mesh","{mesh}","--threads","{threads}"],)"
-        << R"("workdir":"/tmp","options":{"mesh":"coarse","threads":"4"},"allowInputArgs":true})";
+        << R"("workdir":"/tmp","options":{"mesh":"coarse","threads":"4"},"allowInputArgs":true,"ramMb":512})";
     std::ofstream(root / "sim" / "2.json")
-        << R"({"command":"/usr/bin/solver","args":[],"extra":true})";
-    std::ofstream(root / "sim" / "3.json") << R"({"command":"/bin/echo","args":["{unknown}"]})";
-    std::ofstream(root / "prog" / "1.json") << R"({"command":"/bin/{prog}","args":[],"options":{"prog":"rm"}})";
+        << R"({"command":"/usr/bin/solver","args":[],"extra":true,"ramMb":512})";
+    std::ofstream(root / "sim" / "3.json") << R"({"command":"/bin/echo","args":["{unknown}"],"ramMb":512})";
+    std::ofstream(root / "prog" / "1.json") << R"({"command":"/bin/{prog}","args":[],"options":{"prog":"rm"},"ramMb":512})";
     std::ofstream(root / "wd" / "1.json")
-        << R"({"command":"/bin/true","args":[],"workdir":"/tmp/{dir}","options":{"dir":"x"}})";
-    std::ofstream(root / "fixed" / "1.json") << R"({"command":"/bin/true","args":["--fixed"]})";
+        << R"({"command":"/bin/true","args":[],"workdir":"/tmp/{dir}","options":{"dir":"x"},"ramMb":512})";
+    std::ofstream(root / "fixed" / "1.json") << R"({"command":"/bin/true","args":["--fixed"],"ramMb":512})";
+    // ram/1: no ramMb; ram/2: ramMb zero; ram/3: priority is text; ram/4: ramMb and priority given.
+    std::ofstream(root / "ram" / "1.json") << R"({"command":"/bin/true","args":[]})";
+    std::ofstream(root / "ram" / "2.json") << R"({"command":"/bin/true","args":[],"ramMb":0})";
+    std::ofstream(root / "ram" / "3.json") << R"({"command":"/bin/true","args":[],"ramMb":512,"priority":"high"})";
+    std::ofstream(root / "ram" / "4.json") << R"({"command":"/bin/true","args":[],"ramMb":2048,"priority":5})";
     return root;
 }
 
@@ -122,6 +127,23 @@ int main() {
     CHECK(!accepted("not json", templates));
     CHECK(!accepted(R"(["template"])", templates));
     CHECK(!accepted("", templates));
+
+    // Memory estimate and priority: required, positive and integer; priority defaults to 0.
+    CHECK(!accepted(R"({"template":{"name":"ram","version":"1"}})", templates));
+    CHECK(!accepted(R"({"template":{"name":"ram","version":"2"}})", templates));
+    CHECK(!accepted(R"({"template":{"name":"ram","version":"3"}})", templates));
+    const auto withPriority = peacock::parseJobRequest(R"({"template":{"name":"ram","version":"4"}})", templates);
+    CHECK(withPriority.has_value());
+    if (withPriority) {
+        CHECK(withPriority->ramMb == 2048);
+        CHECK(withPriority->priority == 5);
+    }
+    const auto sim = peacock::parseJobRequest(R"({"template":{"name":"sim","version":"1"}})", templates);
+    CHECK(sim.has_value());
+    if (sim) {
+        CHECK(sim->ramMb == 512);
+        CHECK(sim->priority == 0);
+    }
 
     std::filesystem::remove_all(templates);
     std::printf("job_spec: %d checks, %d failed\n", g_checks, g_failures);
