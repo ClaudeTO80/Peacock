@@ -15,6 +15,8 @@ Componenti presenti:
 - `peacock::EventLog` — log di eventi persistente, append-only, con numeri di sequenza
   `seq` e acknowledgement. Un evento viene rimosso dal file solo dopo l'ack del
   dispatcher, così un evento non si perde dopo un crash o una caduta di rete.
+  Il componente è implementato e testato, ma non è ancora collegato a un dispatcher:
+  nessun evento viene oggi inviato da alcun processo.
 - `peacock::RunRegistry` — stato dei tentativi (`attemptId`) con ammissione idempotente:
   lock di avvio `mkdir` nella cartella del tentativo e stato `ACCEPTED` persistito.
 - `peacock::parseJobRequest` — interpreta il body della richiesta di start. Accetta solo
@@ -109,7 +111,10 @@ Un job ammesso entra in `QUEUED` con il file `attempt.json` (comando, argomenti,
 I valori di default sono ragionevoli ma non misurati: vanno calibrati su carico reale.
 `ramMb` è una stima dichiarata dal template; l'agente non la verifica a runtime.
 
-- Non c'è ancora autenticazione (JWT) né invio degli eventi al dispatcher.
+- Autenticazione: oggi c'è solo TLS. Nessun JWT, né per gli agenti né per gli operatori: l'agente
+  non verifica l'identità di chi lo chiama. Il piano e le lacune del modello di autenticazione sono in
+  `docs/Peacock-riepilogo-decisioni.md`, sezione 2.
+- Non c'è ancora invio degli eventi al dispatcher.
 - Il design completo è in `docs/Peacock-riepilogo-decisioni.md`; le voci aperte sono in `TODO.md`.
 
 ## Dipendenze
@@ -170,12 +175,12 @@ Il certificato deve avere `127.0.0.1` come SAN per essere accettato da curl su q
 
 ## Verifiche eseguite
 
-Verificato il 11 dicembre 2026 su GCC 13.3 (Ubuntu), sul ramo `feature/run-launch`.
+Verificato il 11 dicembre 2026 su GCC 13.3 (Ubuntu), sul ramo `main` (commit `3f8e35e`, con `feature/queue` integrato).
 
 | Configurazione | Risultato |
 |---|---|
-| GCC 13.3, Debug, `-Werror`, Ninja | build OK; `ctest` 5/5 passati; `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; `job_spec`: 31; tutti 0 falliti; `wrapper_smoke`: 4 gruppi di controlli sul wrapper |
-| GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 5/5 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
+| GCC 13.3, Debug, `-Werror`, Ninja | build OK; `ctest` 6/6 passati; `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; `job_spec`: 31; tutti 0 falliti; `wrapper_smoke`: 4 gruppi di controlli sul wrapper |
+| GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 6/6 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
 | GCC 13.3, ThreadSanitizer | non rieseguito su questo ramo; l'ultima esecuzione risale al ramo precedente |
 | Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL`; retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 | Coda, unit (`queue`) | selezione per punteggio, FIFO a parità, slot, backfill, prenotazione, invecchiamento, contabilità della memoria, parsing di `/proc/meminfo`, round-trip di `attempt.json` |
