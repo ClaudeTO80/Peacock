@@ -30,12 +30,17 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [ ] Invio al centrale dei cambi di stato (oggi lo stato resta solo sul nodo agente).
 - [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
 
-## Dipendenze da TK4CPP (da verificare nel codice)
+## Dipendenze da TK4CPP
 
-- [ ] Modulo `JWT`: supporta solo HS256 (da `CLAUDE.md` di TK4CPP). Verificare se esiste una denylist di `jti`. Se manca, va implementata.
-- [ ] Modulo `Process`: verificare l'implementazione di `ProcessPosix.cpp` e le estensioni P0 indicate nel documento (`identity()`, `resource_usage()`, `child_exited()`, `killed_by_request`).
-- [ ] Modulo `Zip`: confermare che usa libzip (non miniz, come riportato in una nota precedente) e testare zip64 con un file da 5 GB.
-- [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi.
+Submodule fissato a `2147923` (su `main` di TK4CPP, verificato). Il ramo `feature/process-peacock-integration`
+non ha commit oltre `main`. Nessun file di Peacock include ancora headers TK4CPP.
+
+- [x] Modulo `Process`: su `2147923` esistono `identity()`, `probe_identity()`, `resource_usage()`, `child_exited()` e `ExitStatus::killed_by_request` (verificato nei sorgenti, non ancora usato da Peacock).
+- [ ] Modulo `Process`: verificare il comportamento di `ProcessPosix.cpp` con un processo reale dentro Peacock, prima di integrarlo nel lancio dei run.
+- [ ] Modulo `JWT`: su `2147923` supporta solo HS256 e non scrive né controlla `jti`. Manca una denylist di revoca: va implementata in TK4CPP prima dell'uso in Peacock.
+- [x] Modulo `Zip`: usa libzip (`find_package(libzip 1.11)` o vendored), non miniz. Il riferimento a miniz nelle note precedenti è errato.
+- [ ] Modulo `Zip`: testare zip64 con un file da 5 GB.
+- [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi (JSONCPP, PICOJSON o NLOHMANN).
 
 ## Dispatcher
 
