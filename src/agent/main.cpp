@@ -15,6 +15,7 @@
  */
 #include <httplib.h>
 
+#include "Peacock/AtomicFile.hpp"
 #include "Peacock/AttemptRecovery.hpp"
 #include "Peacock/JobSpec.hpp"
 #include "Peacock/RunRegistry.hpp"
@@ -317,6 +318,53 @@ int main(int argc, char** argv) {
     }
     std::printf("reconciled %zu attempt(s), %zu updated\n", reconciled->examined,
                 reconciled->updated);
+    // Cancels a job that is accepted or running. The marker is picked up by the wrapper, which stops
+    // the job and records KILLED_BY_REQUEST. A job still starting is stopped as soon as it runs.
+    server.Post(R"(/runs/([^/]+)/cancel)", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string attemptId = req.matches[1];
+        if (!peacock::RunRegistry::isValidAttemptId(attemptId)) {
+            res.status = 400;
+            res.set_content(errorBody("invalid attemptId"), "application/json");
+            return;
+        }
+        const std::filesystem::path attemptDir = std::filesystem::path(options.runsDir) / attemptId;
+        std::error_code ec;
+        if (!std::filesystem::is_directory(attemptDir, ec)) {
+            res.status = 404;
+            res.set_content(errorBody("unknown attemptId"), "application/json");
+            return;
+        }
+
+        const auto runs = registry.list();
+        if (!runs) {
+            res.status = 500;
+            res.set_content(errorBody("registry error"), "application/json");
+            return;
+        }
+        std::string state;
+        for (const auto& run : *runs) {
+            if (run.attemptId == attemptId) {
+                state = run.state;
+            }
+        }
+        if (state != "ACCEPTED" && state != "RUNNING") {
+            res.status = 409;
+            res.set_content(errorBody("the job cannot be cancelled in state " +
+                                      (state.empty() ? std::string("NONE") : state)),
+                            "application/json");
+            return;
+        }
+        if (auto written = peacock::writeFileAtomic(attemptDir / "cancel_requested", ""); !written) {
+            res.status = 500;
+            res.set_content(errorBody("cannot record cancel request: " + written.error()), "application/json");
+            return;
+        }
+        res.status = 202;
+        res.set_content(R"({"attemptId":")" + attemptId + R"(","cancel":"requested","state":")" + state +
+                            R"("})",
+                        "application/json");
+    });
+
     server.Get("/runs", [&registry](const httplib::Request&, httplib::Response& res) {
         const auto runs = registry.list();
         if (!runs) {
@@ -365,6 +413,9 @@ int main(int argc, char** argv) {
             const auto launched =
                 launchWrapper(wrapperPath, std::filesystem::path(options.runsDir) / attemptId, *spec);
             if (!launched) {
+                // The job never started: the attempt is closed with START_FAIL, so a retry gets this state
+                // back instead of creating a second launch. The lock stays, as the record of the attempt.
+                (void)registry.setState(attemptId, "START_FAIL");
                 res.status = 500;
                 res.set_content(errorBody("launch failed: " + launched.error()), "application/json");
                 return;

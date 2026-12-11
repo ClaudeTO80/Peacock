@@ -169,6 +169,37 @@ std::expected<std::string, JobSpecError> substitute(std::string_view text, const
 }
 
 /**
+ * @brief Reads an optional boolean member; absent means false.
+ */
+std::expected<bool, JobSpecError> optionalBool(const JsonObject& object, std::string_view key,
+                                               std::string_view where) {
+    const auto it = object.find(key);
+    if (it == object.end()) {
+        return false;
+    }
+    const auto value = it->second.isBool() ? it->second.asBool() : std::unexpected(TK4CPP::JSON::Error{});
+    if (!value) {
+        return std::unexpected(reject(std::string(where) + std::string(key) + " must be true or false"));
+    }
+    return *value;
+}
+
+/**
+ * @brief Checks an option value or an input argument before it reaches the command line.
+ * @details A value may not start with `-`, so it cannot be read as a flag of the program, and may not
+ *          contain NUL. Arguments are passed to the program as argv, never through a shell.
+ */
+std::expected<void, JobSpecError> checkValue(std::string_view value, std::string_view what) {
+    if (!value.empty() && value.front() == '-') {
+        return std::unexpected(reject(std::string(what) + " may not start with '-'"));
+    }
+    if (value.find('\0') != std::string_view::npos) {
+        return std::unexpected(reject(std::string(what) + " may not contain NUL"));
+    }
+    return {};
+}
+
+/**
  * @brief Expands a template request into a concrete job.
  * @param request The `template` object of the request.
  * @param templatesDir Root directory of the templates.
@@ -208,9 +239,14 @@ std::expected<JobSpec, JobSpecError> expandTemplate(const JsonObject& request,
     }
     const JsonObject& definition = templateRef->get();
 
-    if (auto ok = rejectUnknown(definition, {"command", "args", "workdir", "options"}, "template file ");
+    if (auto ok = rejectUnknown(definition, {"command", "args", "workdir", "options", "allowInputArgs"},
+                                "template file ");
         !ok) {
         return std::unexpected(ok.error());
+    }
+    const auto allowInputArgs = optionalBool(definition, "allowInputArgs", "template file ");
+    if (!allowInputArgs) {
+        return std::unexpected(allowInputArgs.error());
     }
     const auto command = optionalString(definition, "command", "template file ");
     if (!command) {
@@ -235,15 +271,22 @@ std::expected<JobSpec, JobSpecError> expandTemplate(const JsonObject& request,
         if (values.find(key) == values.end()) {
             return std::unexpected(reject("unknown option '" + key + "' for template " + **name + " " + **version));
         }
+        if (auto ok = checkValue(value, "option '" + key + "'"); !ok) {
+            return std::unexpected(ok.error());
+        }
         values[key] = value;
     }
 
-    JobSpec spec;
-    const auto expandedCommand = substitute(**command, values);
-    if (!expandedCommand) {
-        return std::unexpected(expandedCommand.error());
+    // Placeholders are allowed in the arguments only. A request must never choose the program or
+    // the working directory, so a placeholder there is rejected when the template is read.
+    if ((*command)->find_first_of("{}") != std::string::npos ||
+        (workdir->has_value() && (*workdir)->find_first_of("{}") != std::string::npos)) {
+        return std::unexpected(reject("template " + **name + " " + **version +
+                                      ": placeholders are allowed only in args"));
     }
-    spec.command = *expandedCommand;
+
+    JobSpec spec;
+    spec.command = **command;
     for (const std::string& arg : *args) {
         const auto expanded = substitute(arg, values);
         if (!expanded) {
@@ -263,6 +306,14 @@ std::expected<JobSpec, JobSpecError> expandTemplate(const JsonObject& request,
     if (!inputArgs) {
         return std::unexpected(inputArgs.error());
     }
+    if (!inputArgs->empty() && !*allowInputArgs) {
+        return std::unexpected(reject("template " + **name + " " + **version + " does not accept inputArgs"));
+    }
+    for (const std::string& input : *inputArgs) {
+        if (auto ok = checkValue(input, "inputArgs element"); !ok) {
+            return std::unexpected(ok.error());
+        }
+    }
     spec.args.insert(spec.args.end(), inputArgs->begin(), inputArgs->end());
 
     if (spec.command.empty()) {
@@ -270,38 +321,6 @@ std::expected<JobSpec, JobSpecError> expandTemplate(const JsonObject& request,
     }
     if (!spec.workdir.empty() && !std::filesystem::path(spec.workdir).is_absolute()) {
         return std::unexpected(reject("workdir must be absolute"));
-    }
-    return spec;
-}
-
-/**
- * @brief Reads a direct request: command, args and workdir.
- */
-std::expected<JobSpec, JobSpecError> directSpec(const JsonObject& root) {
-    if (auto ok = rejectUnknown(root, {"command", "args", "workdir"}, ""); !ok) {
-        return std::unexpected(ok.error());
-    }
-    const auto command = optionalString(root, "command", "");
-    if (!command) {
-        return std::unexpected(command.error());
-    }
-    if (!command->has_value() || (*command)->empty()) {
-        return std::unexpected(reject("'command' must be a non-empty string"));
-    }
-    const auto args = stringArray(root, "args", "");
-    const auto workdir = optionalString(root, "workdir", "");
-    if (!args || !workdir) {
-        return std::unexpected(!args ? args.error() : workdir.error());
-    }
-
-    JobSpec spec;
-    spec.command = **command;
-    spec.args = *args;
-    if (workdir->has_value()) {
-        spec.workdir = **workdir;
-        if (!std::filesystem::path(spec.workdir).is_absolute()) {
-            return std::unexpected(reject("workdir must be absolute"));
-        }
     }
     return spec;
 }
@@ -319,21 +338,23 @@ std::expected<JobSpec, JobSpecError> parseJobRequest(std::string_view body, cons
     }
     const JsonObject& object = objectRef->get();
 
-    if (object.find("template") != object.end()) {
-        if (auto ok = rejectUnknown(object, {"template"}, ""); !ok) {
-            return std::unexpected(ok.error());
-        }
-        const auto& templateValue = object.find("template")->second;
-        if (!templateValue.isObject()) {
-            return std::unexpected(reject("'template' must be an object"));
-        }
-        const auto templateRef = templateValue.asObject();
-        if (!templateRef) {
-            return std::unexpected(reject("'template' must be an object"));
-        }
-        return expandTemplate(templateRef->get(), templatesDir);
+    // Only templates are accepted. A request cannot name a program, an argument list or a working
+    // directory: every command comes from a template file that the operator placed on this machine.
+    const auto templateIt = object.find("template");
+    if (templateIt == object.end()) {
+        return std::unexpected(reject("request must contain a 'template' object; direct commands are not accepted"));
     }
-    return directSpec(object);
+    if (auto ok = rejectUnknown(object, {"template"}, ""); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (!templateIt->second.isObject()) {
+        return std::unexpected(reject("'template' must be an object"));
+    }
+    const auto templateRef = templateIt->second.asObject();
+    if (!templateRef) {
+        return std::unexpected(reject("'template' must be an object"));
+    }
+    return expandTemplate(templateRef->get(), templatesDir);
 }
 
 }  // namespace peacock

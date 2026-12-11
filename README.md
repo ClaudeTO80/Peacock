@@ -17,8 +17,8 @@ Componenti presenti:
   dispatcher, così un evento non si perde dopo un crash o una caduta di rete.
 - `peacock::RunRegistry` — stato dei tentativi (`attemptId`) con ammissione idempotente:
   lock di avvio `mkdir` nella cartella del tentativo e stato `ACCEPTED` persistito.
-- `peacock::parseJobRequest` — interpreta il body della richiesta di start, in forma diretta
-  o da template (vedi sotto).
+- `peacock::parseJobRequest` — interpreta il body della richiesta di start. Accetta solo
+  template letti da file JSON (vedi sotto): nessun comando arriva dalla richiesta.
 - `peacock_wrapper` — processo distaccato che possiede il job tramite `TK4CPP::Process`:
   scrive `identity`, attende il job, rileva il marcatore `cancel_requested` e scrive
   `exitcode` in modo atomico. Il formato dei file è in `docs/Peacock-wrapper-formato-file.md`.
@@ -28,33 +28,41 @@ Componenti presenti:
   - `GET /health` → `UP`, oppure `DRAINING` per 2 s dopo SIGINT/SIGTERM;
   - `POST /runs/{attemptId}/start` → valida il body, ammette il tentativo in modo idempotente
     e avvia il wrapper. Risposta `202` alla prima ammissione, `200` alle successive (il job
-    non viene rilanciato). Se il job non risulta avviato entro 5 s, risposta `500`;
+    non viene rilanciato). Se il job non risulta avviato entro 5 s, il tentativo passa a
+    `START_FAIL` e la risposta è `500`;
+  - `POST /runs/{attemptId}/cancel` → annulla un job in stato `ACCEPTED` o `RUNNING`: scrive il
+    marcatore `cancel_requested`, il wrapper termina il job e lo stato diventa `TERMINATED` con
+    `KILLED_BY_REQUEST`. Risposta `202`; `409` se il job è già terminato, in `START_FAIL` o senza
+    stato; `404` se il tentativo non esiste;
   - `GET /runs` → elenco dei tentativi, con `ORPHANED_START` per i lock senza stato più
     vecchi di `--orphan-timeout`;
   - all'avvio riconcilia gli stati e un thread monitor li aggiorna ogni `--poll-ms`.
 
 ### Forma della richiesta di start
 
-Diretta:
-
-```json
-{"command": "/usr/bin/solver", "args": ["--mesh", "fine"], "workdir": "/abs/dir"}
-```
-
-Da template, letto da `<templates-dir>/<name>/<version>.json`:
+Una sola forma è accettata: il riferimento a un template.
 
 ```json
 {"template": {"name": "sim", "version": "1", "options": {"mesh": "fine"}, "inputArgs": ["in.dat"]}}
 ```
 
-Il file del template contiene `command`, `args`, `workdir` (opzionale) e `options`, cioè i valori
-di default. Ogni `{chiave}` in `command`, `args` e `workdir` viene sostituito dal valore dell'opzione;
-la richiesta può sovrascrivere solo le opzioni dichiarate nel template. `inputArgs` viene aggiunto
-in fondo agli argomenti senza sostituzioni. Non esiste un modo per scrivere un `{` o `}` letterale
-in un template.
+Il template è il file `<templates-dir>/<name>/<version>.json`, scritto dall'operatore. Sono
+ammessi i membri `command`, `args`, `workdir` (opzionale, assoluto), `options` (valori di default)
+e `allowInputArgs` (booleano, default `false`). Nessun altro membro è accettato.
 
-Il `workdir` assente significa la cartella del tentativo. Un `workdir` relativo, un membro sconosciuto
-o un template inesistente danno `400`, senza lasciare alcun lock.
+Regole, pensate per impedire di sottomettere comandi non previsti:
+
+- Il programma (`command`) e la directory (`workdir`) vengono solo dal template. Un placeholder
+  in `command` o `workdir` fa rifiutare il template.
+- La richiesta può dare valori solo alle opzioni dichiarate nel template. Ogni `{chiave}` in `args`
+  è sostituito dal valore; un valore che inizia con `-` o contiene NUL è rifiutato.
+- `inputArgs` è accettato solo se il template ha `allowInputArgs: true`; ogni elemento non può
+  iniziare con `-`. Gli elementi vanno in coda agli argomenti senza sostituzioni.
+- Gli argomenti sono passati al programma come argv, mai attraverso una shell.
+- Non esiste un modo per scrivere un `{` o `}` letterale in un template.
+
+Il `workdir` assente nel template significa la cartella del tentativo. Una richiesta con membri
+sconosciuti, un template inesistente o una regola violata danno `400`, senza lasciare alcun lock.
 
 I file scritti per ogni tentativo sono in `<runs-dir>/<attemptId>/`:
 
@@ -65,15 +73,16 @@ I file scritti per ogni tentativo sono in `<runs-dir>/<attemptId>/`:
 | `exitcode` | wrapper | `v1 <codice> <motivo>`, ultimo file scritto |
 | `stdout.log`, `stderr.log` | wrapper | output del job |
 | `wrapper.log` | agente (stderr del wrapper) | diagnostica del wrapper, non usata per lo stato |
-| `cancel_requested` | chiunque | marcatore: il wrapper termina il job. Nessun endpoint lo crea ancora |
+| `cancel_requested` | endpoint `cancel` | marcatore: il wrapper termina il job |
 
 Limiti noti:
 
-- Un lancio fallito (comando inesistente, directory non valida) lascia il lock senza `identity`.
-  Lo stesso `attemptId` non può essere rilanciato: il tentativo resta `ACCEPTED` e diventa
-  `ORPHANED_START` dopo `--orphan-timeout`. Decidere quale stato assegnare a un lancio fallito
-  richiede una decisione di design, non ancora presa.
-- Non c'è ancora un endpoint per annullare un run.
+- Un job che non parte entro 5 s viene chiuso come `START_FAIL`. Se il wrapper impiega più di
+  5 s e il job parte dopo, il monitor riporta `RUNNING`: il tempo di conferma è una scelta da
+  calibrare.
+- Il cancel su un job appena ammesso, prima che il wrapper registri `identity`, è accettato; il
+  job viene avviato e subito terminato. Questo caso non è coperto da test automatici.
+- Non c'è ancora una coda: ogni richiesta valida viene lanciata subito.
 - Non c'è ancora autenticazione (JWT) né invio degli eventi al dispatcher.
 - Il design completo è in `docs/Peacock-riepilogo-decisioni.md`; le voci aperte sono in `TODO.md`.
 
@@ -125,7 +134,8 @@ nella stessa cartella dell'agente):
 curl --cacert cert.pem https://127.0.0.1:8080/health
 curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/start \
      -H 'Content-Type: application/json' \
-     -d '{"command":"/bin/echo","args":["ciao"]}'          # 202, poi 200 alle richieste successive
+     -d '{"template":{"name":"echo","version":"1","options":{"greeting":"ciao"}}}'   # 202, poi 200
+curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/cancel              # 202 se in corso
 ```
 
 Il certificato deve avere `127.0.0.1` come SAN per essere accettato da curl su quell'indirizzo
@@ -137,10 +147,10 @@ Verificato il 11 dicembre 2026 su GCC 13.3 (Ubuntu), sul ramo `feature/run-launc
 
 | Configurazione | Risultato |
 |---|---|
-| GCC 13.3, Debug, `-Werror`, Ninja | build OK; `ctest` 5/5 passati; `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; `job_spec`: 32; tutti 0 falliti; `wrapper_smoke`: 4 gruppi di controlli sul wrapper |
+| GCC 13.3, Debug, `-Werror`, Ninja | build OK; `ctest` 5/5 passati; `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; `job_spec`: 31; tutti 0 falliti; `wrapper_smoke`: 4 gruppi di controlli sul wrapper |
 | GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 5/5 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
 | GCC 13.3, ThreadSanitizer | non rieseguito su questo ramo; l'ultima esecuzione risale al ramo precedente |
-| Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | job diretto con `exit 7` → `exitcode` `v1 7 EXITED`, stdout registrato; job da template con `inputArgs` → `v1 0 EXITED`; `GET /runs` mostra `TERMINATED`; richiesta ripetuta → `200` senza secondo lancio; body non JSON, opzione sconosciuta, `workdir` relativo → `400` senza lock; comando inesistente → `500` dopo 5 s |
+| Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL`; retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 
 Non verificato: Clang, Windows, macOS, installazione del pacchetto (`find_package`) — le regole
 di installazione non sono ancora scritte. Non verificato il comportamento di `start_detached` con

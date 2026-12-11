@@ -30,20 +30,22 @@ struct JobSpecError {
 
 /**
  * @brief Parses a start request body.
- * @details Two forms are accepted, and exactly one of them must be present:
- *          - direct: `{"command": "...", "args": [...], "workdir": "/abs/dir"}`;
- *          - template: `{"template": {"name": "...", "version": "...", "options": {...}, "inputArgs": [...]}}`.
+ * @details The only accepted form is a template reference:
+ *          `{"template": {"name": "...", "version": "...", "options": {...}, "inputArgs": [...]}}`.
+ *          Direct commands are rejected: every program that can run on the machine comes from a template file.
  *
- *          A template is read from `<templatesDir>/<name>/<version>.json`, with the members `command`, `args`,
- *          `workdir` and `options` (default values of the declared options). Each `{key}` in `command`, `args` and
- *          `workdir` is replaced by the value of option `key`; the request's `options` override the defaults.
- *          A key that the template does not declare, or a placeholder without a declared option, is an error.
- *          `inputArgs` are appended to the expanded arguments without substitution.
- *          There is no escape for a literal `{` or `}` in templates.
+ *          The template is read from `<templatesDir>/<name>/<version>.json`, with the members `command`, `args`,
+ *          `workdir` (optional, absolute), `options` (default values of the declared options) and `allowInputArgs`
+ *          (boolean, default false). Each `{key}` in `args` is replaced by the value of option `key`; the request's
+ *          `options` override the defaults, and only declared options may be given. Placeholders are not allowed in
+ *          `command` or `workdir`, so a request cannot choose the program or the directory.
+ *          Option values, and each `inputArgs` element, may not start with `-` and may not contain NUL.
+ *          `inputArgs` is accepted only when the template sets `allowInputArgs`; the elements are appended to the
+ *          expanded arguments without substitution. A `{` or `}` in a template is always a placeholder delimiter;
+ *          there is no escape for a literal brace.
  *
  *          Names of templates and versions use letters, digits, `.`, `_` and `-`, at most 64 characters, and
- *          may not start with `.`. Unknown members are rejected. `workdir`, when present, must be absolute; its
- *          existence is checked by the caller.
+ *          may not start with `.`. Unknown members are rejected at both levels.
  * @param body Request body as received.
  * @param templatesDir Root directory of the templates.
  * @return The expanded job, or the reason it was rejected.

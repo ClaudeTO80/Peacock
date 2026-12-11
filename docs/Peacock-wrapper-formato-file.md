@@ -8,7 +8,8 @@ Il lancio è avviato dall'agente con `TK4CPP::Process::start_detached`.
 
 File aggiuntivi, di sola diagnostica o di output, non letti dalla ricostruzione: `stdout.log` e
 `stderr.log` (output del job), `wrapper.log` (stderr del wrapper, scritto dall'agente).
-Un lancio fallito non scrive né `identity` né `exitcode`; il caso è aperto (vedi sezione 7).
+Un lancio fallito non scrive né `identity` né `exitcode`: l'agente lo chiude con lo stato
+`START_FAIL` nel file `state`, che la ricostruzione non sovrascrive (il tentativo non ha `identity`).
 
 Riferimenti: `docs/Peacock-riepilogo-decisioni.md`, sezioni 2 (wrapper distaccato),
 6 (liveness, terminazione confermata) e 3 (stato e comunicazione).

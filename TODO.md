@@ -20,7 +20,7 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Rifiuto di bind su porta occupata: cpp-httplib imposta `SO_REUSEPORT` su Linux e faceva partire due istanze sulla stessa porta. Ora `SO_REUSEADDR` via `set_socket_options`, e la seconda istanza esce con codice 1 (`cannot bind`); riavvio sulla stessa porta verificato.
 - [x] TLS obbligatorio (OpenSSL): l'agente parte solo con `--cert` e `--key` (`SSLServer`), `HTTPLIB_REQUIRE_OPENSSL=ON`; HTTP in chiaro non riceve risposta. Verificato con certificato autofirmato di test.
 - [x] Ammissione dei run idempotente sul `attemptId` (`POST /runs/{attemptId}/start`): lock di avvio `mkdir` nella cartella del tentativo, stato `ACCEPTED` persistito; un secondo comando risponde con lo stato esistente (200), un lock senza stato risponde 409, un id non valido 400. Verificato con 20 richieste concorrenti: un solo run ammesso.
-- [x] Lancio del processo tramite il wrapper distaccato: `peacock_wrapper` possiede il job con `TK4CPP::Process`, l'agente lo avvia con `start_detached`, la richiesta di start è `{"command",...}` o `{"template",...}`. Verificato end-to-end con job reali (exit code, stdout, template con `inputArgs`). Limiti: un lancio fallito lascia il lock senza stato (vedi Decisioni aperte); output dei job su file senza limite di dimensione.
+- [x] Lancio del processo tramite il wrapper distaccato: `peacock_wrapper` possiede il job con `TK4CPP::Process`, l'agente lo avvia con `start_detached`, la richiesta di start è `{"command",...}` o `{"template",...}`. Verificato end-to-end con job reali (exit code, stdout, template con `inputArgs`). Un lancio fallito passa a `START_FAIL`. Limiti: output dei job su file senza limite di dimensione.
 - [ ] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato.
 - [x] Lock senza stato visibile come `ORPHANED_START` dopo timeout (`--orphan-timeout`, default 60 s, da calibrare); `GET /runs` elenca i tentativi. L'agente non sostituisce mai un orfano; lo sblocco richiede la dichiarazione dell'operatore.
 - [x] Documento a parte sul formato dei file del wrapper (`docs/Peacock-wrapper-formato-file.md`), in stato di proposta da rivedere prima del codice.
@@ -62,8 +62,9 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [ ] Gestore di licenze (FlexLM, RLM, Sentinel) e punto del checkout.
 - [ ] Shell dei comandi remoti su Windows: PowerShell o `cmd`.
 - [ ] Rapporto con JobRunner: sostituto, livello superiore o progetto separato.
-- [ ] Stato per un lancio fallito: oggi il wrapper non lascia `identity`, il lock resta senza stato, lo stesso `attemptId` non si può rilanciare e il tentativo diventa `ORPHANED_START`. Serve uno stato o un esito esplicito, da approvare nel documento di design.
-- [ ] Endpoint per annullare un run: il wrapper rispetta già il marcatore `cancel_requested`, manca chi lo crea.
+- [x] Stato `START_FAIL` per un lancio fallito: se il job non risulta avviato entro 5 s il tentativo passa a `START_FAIL`; un retry sullo stesso `attemptId` ritorna `START_FAIL` senza rilanciare. Da approvare nel documento di design.
+- [x] Endpoint `POST /runs/{attemptId}/cancel` per job `ACCEPTED` o `RUNNING`: scrive `cancel_requested`, il wrapper termina il job con `KILLED_BY_REQUEST`. `409` per stati terminali, `404` per id inesistenti. Il caso "cancel prima di `identity`" non ha test automatici.
+- [ ] Coda dei job: oggi ogni richiesta valida viene lanciata subito. Il dispatcher dovrà gestire la coda: un job "in coda" non ha ancora un processo.
 - [ ] Escape per `{`/`}` letterali nei template (oggi non esiste).
 
 ## Qualità e rilascio
