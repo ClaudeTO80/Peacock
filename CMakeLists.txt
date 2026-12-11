@@ -94,5 +94,9 @@ if(PEACOCK_BUILD_TESTS)
     if(PEACOCK_BUILD_AGENT)
         add_test(NAME wrapper_smoke
                  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/wrapper_smoke.sh $<TARGET_FILE:peacock_wrapper>)
+        add_test(NAME agent_late_start
+                 COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_late_start.sh
+                         $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>)
+        set_tests_properties(agent_late_start PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()

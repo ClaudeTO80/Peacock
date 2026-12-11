@@ -4,6 +4,8 @@
  */
 #include "Peacock/RunRegistry.hpp"
 
+#include "Peacock/AtomicFile.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <fstream>
@@ -23,27 +25,16 @@ constexpr const char* kOrphanedState = "ORPHANED_START";
 constexpr const char* kStartingState = "STARTING";
 
 /**
- * @brief Writes @p value to @p target through a temporary file and a rename.
+ * @brief Writes @p value to @p target atomically and durably.
+ * @details Delegates to peacock::writeFileAtomic, which flushes to disk with fsync(2) before the rename.
+ *          A state written without the flush could be left empty after a power loss, and an empty state
+ *          would then be read as an existing attempt with no state.
  * @param target Destination file.
  * @param value Text to store.
  * @return true on success.
  */
 bool writeAtomically(const std::filesystem::path& target, const std::string& value) {
-    const std::filesystem::path temporary = target.string() + ".tmp";
-    {
-        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return false;
-        }
-        out << value;
-        out.flush();
-        if (!out) {
-            return false;
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(temporary, target, ec);
-    return !ec;
+    return writeFileAtomic(target, value).has_value();
 }
 
 /**

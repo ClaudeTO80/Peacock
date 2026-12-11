@@ -267,6 +267,13 @@ std::expected<void, std::string> launchWrapper(const std::filesystem::path& wrap
     std::error_code ec;
     while (!std::filesystem::exists(attemptDir / "identity", ec)) {
         if (std::chrono::steady_clock::now() >= deadline) {
+            // The wrapper is still alive and may yet start the job after the timeout. The attempt is
+            // reported as START_FAIL, so the job must not run: the cancel marker makes the wrapper stop
+            // it as soon as it runs, and the attempt ends as TERMINATED, never as a running job.
+            if (auto marked = peacock::writeFileAtomic(attemptDir / "cancel_requested", ""); !marked) {
+                std::fprintf(stderr, "cannot stop late job in %s: %s\n", attemptDir.c_str(),
+                             marked.error().c_str());
+            }
             return std::unexpected("the job did not start; see wrapper.log in the attempt directory");
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -306,6 +313,25 @@ bool occupiesSlot(const std::string& state) {
 }
 
 /**
+ * @brief Writes a state for an attempt, retrying once, and reports a failure on stderr.
+ * @details A state that cannot be written leaves the attempt in the wrong state: a failed start
+ *          that stays ACCEPTED keeps occupying a slot. The failure must therefore never be silent.
+ * @return true if the state was written.
+ */
+bool recordState(peacock::RunRegistry& registry, const std::string& attemptId, std::string_view state) {
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        const auto written = registry.setState(attemptId, state);
+        if (written) {
+            return true;
+        }
+        std::fprintf(stderr, "scheduler: cannot record %.*s for %s (attempt %d): %s\n",
+                     static_cast<int>(state.size()), state.data(), attemptId.c_str(), attempt,
+                     written.error().message.c_str());
+    }
+    return false;
+}
+
+/**
  * @brief Launches the queued jobs that the scheduler selects now.
  * @details Caller holds g_queueMutex. Each launch waits for the job's identity, so the monitor
  *          is busy for at most the launch timeout per job.
@@ -330,14 +356,14 @@ void dispatchQueued(peacock::RunRegistry& registry, const std::filesystem::path&
         if (run.state == "QUEUED") {
             if (!spec) {
                 std::fprintf(stderr, "scheduler: %s: %s\n", run.attemptId.c_str(), spec.error().c_str());
-                (void)registry.setState(run.attemptId, "START_FAIL");
+                (void)recordState(registry, run.attemptId, "START_FAIL");
                 continue;
             }
             queued.push_back({run.attemptId, spec->job.ramMb, spec->job.priority, spec->submittedAtMs});
             specs.emplace(run.attemptId, *spec);
         } else if (run.state == "ACCEPTED" && !spec) {
             // Admission was interrupted between taking the lock and queuing it: it can never run.
-            (void)registry.setState(run.attemptId, "START_FAIL");
+            (void)recordState(registry, run.attemptId, "START_FAIL");
         } else if (occupiesSlot(run.state)) {
             ++capacity.occupiedJobs;
             if (spec) {
@@ -360,9 +386,9 @@ void dispatchQueued(peacock::RunRegistry& registry, const std::filesystem::path&
         const auto launched = launchWrapper(wrapperPath, std::filesystem::path(options.runsDir) / attemptId,
                                             specs.at(attemptId).job);
         if (!launched) {
-            (void)registry.setState(attemptId, "START_FAIL");
             std::fprintf(stderr, "scheduler: %s failed to start: %s\n", attemptId.c_str(),
                          launched.error().c_str());
+            (void)recordState(registry, attemptId, "START_FAIL");
             continue;
         }
         std::printf("scheduler: started %s\n", attemptId.c_str());
