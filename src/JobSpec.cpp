@@ -8,6 +8,8 @@
 #include <TK4CPP/JSON/Value.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <string>
 #include <fstream>
 #include <initializer_list>
 #include <map>
@@ -17,6 +19,9 @@
 
 namespace peacock {
 namespace {
+
+/// Upper bound of a template ramMb (1 TiB); a larger value is a template error.
+constexpr std::int64_t kMaxRamMb = 1024LL * 1024 * 1024;
 
 using JsonObject = TK4CPP::JSON::Value::Object;
 using JsonArray = TK4CPP::JSON::Value::Array;
@@ -185,6 +190,23 @@ std::expected<bool, JobSpecError> optionalBool(const JsonObject& object, std::st
 }
 
 /**
+ * @brief Reads an integer member, returning @p fallback when it is absent.
+ * @details Only integers are accepted; a real number or a string is rejected.
+ */
+std::expected<std::int64_t, JobSpecError> optionalInteger(const JsonObject& object, std::string_view key,
+                                                          std::int64_t fallback, std::string_view where) {
+    const auto it = object.find(key);
+    if (it == object.end()) {
+        return fallback;
+    }
+    const auto value = it->second.isInteger() ? it->second.asInt64() : std::unexpected(TK4CPP::JSON::Error{});
+    if (!value) {
+        return std::unexpected(reject(std::string(where) + std::string(key) + " must be an integer"));
+    }
+    return *value;
+}
+
+/**
  * @brief Checks an option value or an input argument before it reaches the command line.
  * @details A value may not start with `-`, so it cannot be read as a flag of the program, and may not
  *          contain NUL. Arguments are passed to the program as argv, never through a shell.
@@ -239,7 +261,7 @@ std::expected<JobSpec, JobSpecError> expandTemplate(const JsonObject& request,
     }
     const JsonObject& definition = templateRef->get();
 
-    if (auto ok = rejectUnknown(definition, {"command", "args", "workdir", "options", "allowInputArgs"},
+    if (auto ok = rejectUnknown(definition, {"command", "args", "workdir", "options", "allowInputArgs", "ramMb", "priority"},
                                 "template file ");
         !ok) {
         return std::unexpected(ok.error());
@@ -247,6 +269,20 @@ std::expected<JobSpec, JobSpecError> expandTemplate(const JsonObject& request,
     const auto allowInputArgs = optionalBool(definition, "allowInputArgs", "template file ");
     if (!allowInputArgs) {
         return std::unexpected(allowInputArgs.error());
+    }
+    // ramMb is the memory the job is expected to need; the scheduler admits it only when that much is free.
+    // priority is added to the score of the queued job, see Scheduler.hpp.
+    const auto ramMb = optionalInteger(definition, "ramMb", 0, "template file ");
+    const auto priority = optionalInteger(definition, "priority", 0, "template file ");
+    if (!ramMb || !priority) {
+        return std::unexpected(!ramMb ? ramMb.error() : priority.error());
+    }
+    if (*ramMb <= 0 || *ramMb > kMaxRamMb) {
+        return std::unexpected(reject("template " + **name + " " + **version + " needs a ramMb between 1 and " +
+                                      std::to_string(kMaxRamMb)));
+    }
+    if (*priority < -1000 || *priority > 1000) {
+        return std::unexpected(reject("template " + **name + " " + **version + " priority must be between -1000 and 1000"));
     }
     const auto command = optionalString(definition, "command", "template file ");
     if (!command) {
@@ -286,6 +322,8 @@ std::expected<JobSpec, JobSpecError> expandTemplate(const JsonObject& request,
     }
 
     JobSpec spec;
+    spec.ramMb = *ramMb;
+    spec.priority = *priority;
     spec.command = **command;
     for (const std::string& arg : *args) {
         const auto expanded = substitute(arg, values);

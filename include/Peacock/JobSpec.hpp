@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <string>
@@ -19,6 +20,8 @@ struct JobSpec {
     std::string command;             ///< Program to run; looked up on PATH when it has no slash.
     std::vector<std::string> args;   ///< Arguments after the program name.
     std::string workdir;             ///< Absolute working directory; empty means the attempt directory.
+    std::int64_t ramMb = 0;          ///< Memory the job is expected to need, in MiB (template `ramMb`, required).
+    std::int64_t priority = 0;       ///< Base priority of the job (template `priority`, default 0).
 };
 
 /**
@@ -35,7 +38,7 @@ struct JobSpecError {
  *          Direct commands are rejected: every program that can run on the machine comes from a template file.
  *
  *          The template is read from `<templatesDir>/<name>/<version>.json`, with the members `command`, `args`,
- *          `workdir` (optional, absolute), `options` (default values of the declared options) and `allowInputArgs`
+ *          `ramMb` (required positive integer, MiB), `priority` (optional integer, default 0), `workdir` (optional, absolute), `options` (default values of the declared options) and `allowInputArgs`
  *          (boolean, default false). Each `{key}` in `args` is replaced by the value of option `key`; the request's
  *          `options` override the defaults, and only declared options may be given. Placeholders are not allowed in
  *          `command` or `workdir`, so a request cannot choose the program or the directory.

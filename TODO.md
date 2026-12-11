@@ -64,7 +64,9 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [ ] Rapporto con JobRunner: sostituto, livello superiore o progetto separato.
 - [x] Stato `START_FAIL` per un lancio fallito: se il job non risulta avviato entro 5 s il tentativo passa a `START_FAIL`; un retry sullo stesso `attemptId` ritorna `START_FAIL` senza rilanciare. Da approvare nel documento di design.
 - [x] Endpoint `POST /runs/{attemptId}/cancel` per job `ACCEPTED` o `RUNNING`: scrive `cancel_requested`, il wrapper termina il job con `KILLED_BY_REQUEST`. `409` per stati terminali, `404` per id inesistenti. Il caso "cancel prima di `identity`" non ha test automatici.
-- [ ] Coda dei job: oggi ogni richiesta valida viene lanciata subito. Il dispatcher dovrà gestire la coda: un job "in coda" non ha ancora un processo.
+- [x] Coda dei job (branch `feature/queue`): ammissione in `QUEUED` con `attempt.json`; lancio dal monitor con `--max-jobs`; punteggio = `priority` + attesa / `--aging-minutes`; memoria con `ramMb` (obbligatorio nel template) e margine max(10%, 1 GiB); backfill e prenotazione dopo `--reserve-after-minutes`; `cancel` su `QUEUED` → `CANCELLED` senza lancio; coda ripresa dopo riavvio. Verificato: unit test (`queue`) e scenario HTTPS con max-jobs 1, cancel in coda, rifiuto `ramMb` eccessivo, riavvio con job in coda.
+- [ ] Coda: calibrare `--aging-minutes`, `--reserve-after-minutes` e il margine di memoria su carico reale. Non verificato: più agenti, prenotazione in scenario lungo, `ramMb` misurato invece che dichiarato.
+- [ ] Coda: un lancio è sincrono nel monitor (fino a 5 s per job che non parte); con molti job che falliscono il monitor ritarda la riconciliazione.
 - [ ] Escape per `{`/`}` letterali nei template (oggi non esiste).
 
 ## Qualità e rilascio

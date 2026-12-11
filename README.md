@@ -27,10 +27,12 @@ Componenti presenti:
 - `peacock_agent` — agente HTTPS che ascolta solo su `127.0.0.1`:
   - `GET /health` → `UP`, oppure `DRAINING` per 2 s dopo SIGINT/SIGTERM;
   - `POST /runs/{attemptId}/start` → valida il body, ammette il tentativo in modo idempotente
-    e avvia il wrapper. Risposta `202` alla prima ammissione, `200` alle successive (il job
-    non viene rilanciato). Se il job non risulta avviato entro 5 s, il tentativo passa a
-    `START_FAIL` e la risposta è `500`;
-  - `POST /runs/{attemptId}/cancel` → annulla un job in stato `ACCEPTED` o `RUNNING`: scrive il
+    e lo mette in coda in stato `QUEUED`. Risposta `202` alla prima ammissione, `200` alle
+    successive (il job non viene rimesso in coda). Un job che non può mai entrare in memoria
+    (`ramMb` oltre la capacità utile) è rifiutato con `400`. Il lancio avviene dalla coda, vedi sotto;
+    se il job non risulta avviato entro 5 s, il tentativo passa a `START_FAIL`;
+  - `POST /runs/{attemptId}/cancel` → un job `QUEUED` passa a `CANCELLED` senza mai essere lanciato
+    (`200`). Un job in stato `ACCEPTED` o `RUNNING` viene annullato: scrive il
     marcatore `cancel_requested`, il wrapper termina il job e lo stato diventa `TERMINATED` con
     `KILLED_BY_REQUEST`. Risposta `202`; `409` se il job è già terminato, in `START_FAIL` o senza
     stato; `404` se il tentativo non esiste;
@@ -52,6 +54,8 @@ e `allowInputArgs` (booleano, default `false`). Nessun altro membro è accettato
 
 Regole, pensate per impedire di sottomettere comandi non previsti:
 
+- `ramMb` (obbligatorio, intero positivo in MiB) e `priority` (intero, default 0, tra −1000 e 1000) sono
+  nel template: la richiesta non può cambiarli.
 - Il programma (`command`) e la directory (`workdir`) vengono solo dal template. Un placeholder
   in `command` o `workdir` fa rifiutare il template.
 - La richiesta può dare valori solo alle opzioni dichiarate nel template. Ogni `{chiave}` in `args`
@@ -68,6 +72,7 @@ I file scritti per ogni tentativo sono in `<runs-dir>/<attemptId>/`:
 
 | File | Scritto da | Contenuto |
 |---|---|---|
+| `attempt.json` | agente | job ammesso (comando, argomenti, `ramMb`, `priority`, istante di ammissione) |
 | `state` | agente | stato del tentativo |
 | `identity` | wrapper | `v1 <pid> <starttime>` del job |
 | `exitcode` | wrapper | `v1 <codice> <motivo>`, ultimo file scritto |
@@ -82,7 +87,28 @@ Limiti noti:
   calibrare.
 - Il cancel su un job appena ammesso, prima che il wrapper registri `identity`, è accettato; il
   job viene avviato e subito terminato. Questo caso non è coperto da test automatici.
-- Non c'è ancora una coda: ogni richiesta valida viene lanciata subito.
+- Coda: vedi la sezione successiva. La coda è in memoria solo per il calcolo; il suo stato è nei file,
+  quindi sopravvive a un riavvio dell'agente.
+
+### Coda e scheduling
+
+Un job ammesso entra in `QUEUED` con il file `attempt.json` (comando, argomenti, `workdir`, `ramMb`,
+`priority`, istante di ammissione). Il monitor, ogni `--poll-ms`, lancia i job che lo scheduler sceglie
+(`src/Scheduler.cpp`, funzione pura `selectDispatch`):
+
+- punteggio = `priority` del template + minuti di attesa / `--aging-minutes` (default 10): un job che
+  aspetta guadagna un punto ogni 10 minuti e non può essere superato per sempre da lavoro più recente;
+- a parità di punteggio vince chi è stato ammesso prima;
+- slot: al massimo `--max-jobs` job occupati (`ACCEPTED`, `RUNNING`, `NOT_CONFIRMED`); default il numero di thread;
+- memoria: `MemAvailable` − margine − somma di `ramMb` dei job occupati; margine = max(10% del totale, 1 GiB).
+  Il calcolo è prudente, perché conta per intero la stima anche dove il kernel ne ha già contato una parte;
+- backfill: un job che non entra viene saltato e i successivi più piccoli possono partire;
+- prenotazione: un job bloccato da più di `--reserve-after-minutes` (default 30) blocca la coda finché
+  non entra. Senza questa regola un job grande potrebbe non partire mai.
+
+I valori di default sono ragionevoli ma non misurati: vanno calibrati su carico reale.
+`ramMb` è una stima dichiarata dal template; l'agente non la verifica a runtime.
+
 - Non c'è ancora autenticazione (JWT) né invio degli eventi al dispatcher.
 - Il design completo è in `docs/Peacock-riepilogo-decisioni.md`; le voci aperte sono in `TODO.md`.
 
@@ -130,7 +156,8 @@ nella stessa cartella dell'agente):
 ```sh
 ./build/peacock_agent 8080 --cert cert.pem --key key.pem \
     [--runs-dir peacock-runs] [--templates-dir peacock-templates] \
-    [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS]
+    [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] \
+    [--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M]
 curl --cacert cert.pem https://127.0.0.1:8080/health
 curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/start \
      -H 'Content-Type: application/json' \
@@ -151,6 +178,8 @@ Verificato il 11 dicembre 2026 su GCC 13.3 (Ubuntu), sul ramo `feature/run-launc
 | GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 5/5 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
 | GCC 13.3, ThreadSanitizer | non rieseguito su questo ramo; l'ultima esecuzione risale al ramo precedente |
 | Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL`; retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
+| Coda, unit (`queue`) | selezione per punteggio, FIFO a parità, slot, backfill, prenotazione, invecchiamento, contabilità della memoria, parsing di `/proc/meminfo`, round-trip di `attempt.json` |
+| Agente end-to-end con coda, HTTPS, `--max-jobs 1` | un job in esecuzione e uno in coda: il secondo parte solo dopo il primo; `cancel` su `QUEUED` → `CANCELLED`, mai lanciato (nessun `identity`); `ramMb` oltre la capacità → `400`; riavvio con un job in coda: resta `QUEUED` e parte dopo l'annullamento di quello in esecuzione |
 
 Non verificato: Clang, Windows, macOS, installazione del pacchetto (`find_package`) — le regole
 di installazione non sono ancora scritte. Non verificato il comportamento di `start_detached` con
@@ -162,7 +191,10 @@ un job che produce molto output (il test usa output di poche righe).
 include/Peacock/AtomicFile.hpp      scrittura atomica dei file di stato
 include/Peacock/AttemptRecovery.hpp ricostruzione dello stato dai file del wrapper
 include/Peacock/EventLog.hpp        log di eventi
-include/Peacock/JobSpec.hpp         parsing della richiesta di start (diretta o da template)
+include/Peacock/JobSpec.hpp         parsing della richiesta di start (da template)
+include/Peacock/AttemptSpec.hpp     `attempt.json`: il job ammesso, scritto prima dello stato QUEUED
+include/Peacock/Scheduler.hpp       scelta dei job in coda (punteggio, slot, memoria, prenotazione)
+include/Peacock/SystemMemory.hpp    MemTotal e MemAvailable da /proc/meminfo
 include/Peacock/RunRegistry.hpp     registro dei tentativi, ammissione idempotente
 src/agent/main.cpp                  agente HTTPS
 src/wrapper/main.cpp                wrapper distaccato che possiede il job

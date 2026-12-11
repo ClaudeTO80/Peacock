@@ -41,7 +41,10 @@ add_library(peacock_core
     src/RunRegistry.cpp
     src/AttemptRecovery.cpp
     src/AtomicFile.cpp
-    src/JobSpec.cpp)
+    src/JobSpec.cpp
+    src/AttemptSpec.cpp
+    src/Scheduler.cpp
+    src/SystemMemory.cpp)
 target_include_directories(peacock_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -82,6 +85,11 @@ if(PEACOCK_BUILD_TESTS)
     target_link_libraries(peacock_job_spec_tests PRIVATE peacock_core)
     target_compile_options(peacock_job_spec_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME job_spec COMMAND peacock_job_spec_tests)
+
+    add_executable(peacock_queue_tests tests/queue_test.cpp)
+    target_link_libraries(peacock_queue_tests PRIVATE peacock_core)
+    target_compile_options(peacock_queue_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME queue COMMAND peacock_queue_tests)
 
     if(PEACOCK_BUILD_AGENT)
         add_test(NAME wrapper_smoke

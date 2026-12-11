@@ -18,7 +18,10 @@
 #include "Peacock/AtomicFile.hpp"
 #include "Peacock/AttemptRecovery.hpp"
 #include "Peacock/JobSpec.hpp"
+#include "Peacock/AttemptSpec.hpp"
 #include "Peacock/RunRegistry.hpp"
+#include "Peacock/Scheduler.hpp"
+#include "Peacock/SystemMemory.hpp"
 
 #include <TK4CPP/Process.hpp>
 
@@ -27,10 +30,15 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <expected>
+#include <fstream>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <map>
+#include <mutex>
+#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -60,6 +68,16 @@ std::atomic<bool> g_draining{false};
 /// Set by the main thread after the listener has stopped, to end the state monitor.
 std::atomic<bool> g_monitorStop{false};
 
+/// Serialises admission, cancel and dispatch, so the queue is read and changed by one caller at a time.
+std::mutex g_queueMutex;
+
+/**
+ * @brief Default concurrency limit: one job per hardware thread, at least one.
+ */
+std::size_t defaultMaxJobs() {
+    return std::max(1U, std::thread::hardware_concurrency());
+}
+
 /**
  * @brief Command-line settings of the agent.
  */
@@ -71,6 +89,9 @@ struct Options {
     std::string templatesDir = "peacock-templates";  ///< Root of the job templates.
     long orphanTimeoutSeconds = 60;        ///< Age after which a stateless start lock is ORPHANED_START.
     long pollMilliseconds = 1000;          ///< Interval of the background state monitor.
+    std::size_t maxJobs = defaultMaxJobs();  ///< Concurrency limit: jobs launched and not yet finished.
+    std::int64_t agingMinutes = 10;        ///< Waiting minutes that add one point to a queued job's score.
+    std::int64_t reserveAfterMinutes = 30; ///< Wait after which a blocked job holds the queue.
 };
 
 /**
@@ -107,7 +128,8 @@ bool parseArgs(int argc, char** argv, Options& out) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--cert" || arg == "--key" || arg == "--runs-dir" || arg == "--templates-dir" ||
-            arg == "--orphan-timeout" || arg == "--poll-ms") {
+            arg == "--orphan-timeout" || arg == "--poll-ms" || arg == "--max-jobs" ||
+            arg == "--aging-minutes" || arg == "--reserve-after-minutes") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -128,11 +150,19 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 }
                 if (arg == "--orphan-timeout") {
                     out.orphanTimeoutSeconds = number;
+                } else if (arg == "--reserve-after-minutes") {
+                    out.reserveAfterMinutes = number;  // zero: a blocked job holds the queue at once
                 } else {
                     if (number == 0) {
-                        return false;  // a zero interval would spin the monitor
+                        return false;  // a zero limit or interval would stall or spin the agent
                     }
-                    out.pollMilliseconds = number;
+                    if (arg == "--poll-ms") {
+                        out.pollMilliseconds = number;
+                    } else if (arg == "--max-jobs") {
+                        out.maxJobs = static_cast<std::size_t>(number);
+                    } else {
+                        out.agingMinutes = number;
+                    }
                 }
             }
         } else if (!portSeen) {
@@ -245,6 +275,102 @@ std::expected<void, std::string> launchWrapper(const std::filesystem::path& wrap
 }
 
 /**
+ * @brief Milliseconds since the Unix epoch: admission time of a job and the clock of the aging rule.
+ */
+std::int64_t epochMilliseconds() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+/**
+ * @brief Reads and parses the `attempt.json` of an attempt.
+ * @param attemptDir Directory of the attempt.
+ * @return The spec, or a message when the file is missing or malformed.
+ */
+std::expected<peacock::AttemptSpec, std::string> loadAttemptSpec(const std::filesystem::path& attemptDir) {
+    std::ifstream in(attemptDir / peacock::kAttemptSpecFile, std::ios::binary);
+    if (!in) {
+        return std::unexpected("attempt.json is missing");
+    }
+    std::ostringstream text;
+    text << in.rdbuf();
+    return peacock::parseAttemptSpec(text.str());
+}
+
+/**
+ * @brief Whether a state holds a concurrency slot and its memory estimate: launched and not finished.
+ */
+bool occupiesSlot(const std::string& state) {
+    return state == "ACCEPTED" || state == "RUNNING" || state == "NOT_CONFIRMED";
+}
+
+/**
+ * @brief Launches the queued jobs that the scheduler selects now.
+ * @details Caller holds g_queueMutex. Each launch waits for the job's identity, so the monitor
+ *          is busy for at most the launch timeout per job.
+ */
+void dispatchQueued(peacock::RunRegistry& registry, const std::filesystem::path& wrapperPath,
+                    const Options& options) {
+    const auto runs = registry.list();
+    const auto memory = peacock::readMemoryInfo();
+    if (!runs || !memory) {
+        std::fprintf(stderr, "scheduler: cannot read runs or memory; nothing dispatched\n");
+        return;
+    }
+
+    peacock::Capacity capacity;
+    capacity.maxJobs = options.maxJobs;
+    std::int64_t occupiedMb = 0;
+    std::vector<peacock::Candidate> queued;
+    std::map<std::string, peacock::AttemptSpec> specs;
+    for (const auto& run : *runs) {
+        const std::filesystem::path attemptDir = std::filesystem::path(options.runsDir) / run.attemptId;
+        const auto spec = loadAttemptSpec(attemptDir);
+        if (run.state == "QUEUED") {
+            if (!spec) {
+                std::fprintf(stderr, "scheduler: %s: %s\n", run.attemptId.c_str(), spec.error().c_str());
+                (void)registry.setState(run.attemptId, "START_FAIL");
+                continue;
+            }
+            queued.push_back({run.attemptId, spec->job.ramMb, spec->job.priority, spec->submittedAtMs});
+            specs.emplace(run.attemptId, *spec);
+        } else if (run.state == "ACCEPTED" && !spec) {
+            // Admission was interrupted between taking the lock and queuing it: it can never run.
+            (void)registry.setState(run.attemptId, "START_FAIL");
+        } else if (occupiesSlot(run.state)) {
+            ++capacity.occupiedJobs;
+            if (spec) {
+                occupiedMb += spec->job.ramMb;
+            }
+        }
+    }
+
+    capacity.freeMb = memory->availableMb - peacock::memoryMarginMb(memory->totalMb) - occupiedMb;
+    peacock::SchedulePolicy policy;
+    policy.agingMinutesPerPoint = options.agingMinutes;
+    policy.reserveAfterMinutes = options.reserveAfterMinutes;
+
+    for (const std::string& attemptId : peacock::selectDispatch(queued, capacity, epochMilliseconds(), policy)) {
+        if (auto marked = registry.setState(attemptId, "ACCEPTED"); !marked) {
+            std::fprintf(stderr, "scheduler: cannot mark %s accepted: %s\n", attemptId.c_str(),
+                         marked.error().message.c_str());
+            continue;
+        }
+        const auto launched = launchWrapper(wrapperPath, std::filesystem::path(options.runsDir) / attemptId,
+                                            specs.at(attemptId).job);
+        if (!launched) {
+            (void)registry.setState(attemptId, "START_FAIL");
+            std::fprintf(stderr, "scheduler: %s failed to start: %s\n", attemptId.c_str(),
+                         launched.error().c_str());
+            continue;
+        }
+        std::printf("scheduler: started %s\n", attemptId.c_str());
+        std::fflush(stdout);
+    }
+}
+
+/**
  * @brief Returns the agent state reported by `/health`.
  * @return `DRAINING` after a shutdown request, `UP` otherwise.
  */
@@ -271,6 +397,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: %s [port] --cert CERT.pem --key KEY.pem [--runs-dir DIR] "
                      "[--templates-dir DIR] [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] "
+                     "[--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M] "
                      "(TLS is required; peacock_wrapper must sit next to the agent)\n",
                      argv[0]);
         return 2;
@@ -335,6 +462,7 @@ int main(int argc, char** argv) {
             return;
         }
 
+        std::lock_guard<std::mutex> lock(g_queueMutex);
         const auto runs = registry.list();
         if (!runs) {
             res.status = 500;
@@ -346,6 +474,18 @@ int main(int argc, char** argv) {
             if (run.attemptId == attemptId) {
                 state = run.state;
             }
+        }
+        if (state == "QUEUED") {
+            // Never launched: the job is closed here and nothing will run for it.
+            if (auto done = registry.setState(attemptId, "CANCELLED"); !done) {
+                res.status = 500;
+                res.set_content(errorBody("cannot record cancel: " + done.error().message), "application/json");
+                return;
+            }
+            res.status = 200;
+            res.set_content(R"({"attemptId":")" + attemptId + R"(","cancel":"done","state":"CANCELLED"})",
+                            "application/json");
+            return;
         }
         if (state != "ACCEPTED" && state != "RUNNING") {
             res.status = 409;
@@ -399,6 +539,20 @@ int main(int argc, char** argv) {
             return;
         }
 
+        // A job that can never fit is refused now: queuing it would block the queue forever.
+        const auto memory = peacock::readMemoryInfo();
+        if (!memory) {
+            res.status = 500;
+            res.set_content(errorBody("cannot read memory figures: " + memory.error()), "application/json");
+            return;
+        }
+        if (spec->ramMb > memory->totalMb - peacock::memoryMarginMb(memory->totalMb)) {
+            res.status = 400;
+            res.set_content(errorBody("the job needs more memory than this agent can give"), "application/json");
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(g_queueMutex);
         const auto result = registry.start(attemptId);
         if (!result) {
             const bool invalid =
@@ -408,23 +562,27 @@ int main(int argc, char** argv) {
                             "application/json");
             return;
         }
+        std::string state = result->state;
         if (result->outcome == peacock::StartOutcome::Created) {
-            // The lock was created by this request; the job starts only now, once.
-            const auto launched =
-                launchWrapper(wrapperPath, std::filesystem::path(options.runsDir) / attemptId, *spec);
-            if (!launched) {
-                // The job never started: the attempt is closed with START_FAIL, so a retry gets this state
-                // back instead of creating a second launch. The lock stays, as the record of the attempt.
+            // Admitted once: the job is recorded as QUEUED and the scheduler launches it later.
+            // The spec is written before the state, so a QUEUED attempt always has its spec.
+            const std::filesystem::path attemptDir = std::filesystem::path(options.runsDir) / attemptId;
+            const peacock::AttemptSpec queuedSpec{*spec, epochMilliseconds()};
+            const auto written = peacock::writeFileAtomic(attemptDir / peacock::kAttemptSpecFile,
+                                                          peacock::serializeAttemptSpec(queuedSpec));
+            const bool queued = written.has_value() && registry.setState(attemptId, "QUEUED").has_value();
+            if (!queued) {
                 (void)registry.setState(attemptId, "START_FAIL");
                 res.status = 500;
-                res.set_content(errorBody("launch failed: " + launched.error()), "application/json");
+                res.set_content(errorBody("cannot queue job"), "application/json");
                 return;
             }
+            state = "QUEUED";
         }
         const auto [name, status] = describeOutcome(result->outcome);
         res.status = status;
         res.set_content(R"({"attemptId":")" + attemptId + R"(","outcome":")" + name +
-                            R"(","state":")" + result->state + R"("})",
+                            R"(","state":")" + state + R"("})",
                         "application/json");
     });
 
@@ -446,14 +604,21 @@ int main(int argc, char** argv) {
     // Real-time state: recompute non-final attempts from their wrapper files. This
     // thread is the only writer of states after startup; the HTTP handlers only read
     // them and create new attempts.
-    std::thread monitor([&registry, &options] {
+    // Real-time state and scheduling: the monitor recomputes non-final attempts from their wrapper
+    // files, then starts the queued jobs that fit. It holds g_queueMutex for each pass, so admission
+    // and cancel never see a half-updated queue.
+    std::thread monitor([&registry, &options, &wrapperPath] {
         while (!g_monitorStop.load()) {
-            const auto report = peacock::reconcileRuns(registry, peacock::linuxProcessStartTime);
-            if (!report) {
-                std::fprintf(stderr, "state monitor: %s\n", report.error().message.c_str());
-            } else if (report->updated > 0) {
-                std::printf("state monitor: %zu attempt(s) updated\n", report->updated);
-                std::fflush(stdout);
+            {
+                std::lock_guard<std::mutex> lock(g_queueMutex);
+                const auto report = peacock::reconcileRuns(registry, peacock::linuxProcessStartTime);
+                if (!report) {
+                    std::fprintf(stderr, "state monitor: %s\n", report.error().message.c_str());
+                } else if (report->updated > 0) {
+                    std::printf("state monitor: %zu attempt(s) updated\n", report->updated);
+                    std::fflush(stdout);
+                }
+                dispatchQueued(registry, wrapperPath, options);
             }
             for (long waited = 0; waited < options.pollMilliseconds && !g_monitorStop.load();
                  waited += 50) {

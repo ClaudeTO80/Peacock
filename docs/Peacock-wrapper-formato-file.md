@@ -11,6 +11,12 @@ File aggiuntivi, di sola diagnostica o di output, non letti dalla ricostruzione:
 Un lancio fallito non scrive né `identity` né `exitcode`: l'agente lo chiude con lo stato
 `START_FAIL` nel file `state`, che la ricostruzione non sovrascrive (il tentativo non ha `identity`).
 
+Prima del lancio il tentativo è in coda: il file `attempt.json` (comando, argomenti, `workdir`, `ramMb`,
+`priority`, `submittedAtMs`) è scritto con scrittura atomica e poi lo stato diventa `QUEUED`. Il
+lancio passa a `ACCEPTED` e il wrapper scrive `identity`. Un `cancel` su `QUEUED` porta a `CANCELLED`
+senza creare alcun file del wrapper. Un tentativo `ACCEPTED` senza `attempt.json` è un'ammissione
+interrotta e diventa `START_FAIL` alla prima passata dello scheduler.
+
 Riferimenti: `docs/Peacock-riepilogo-decisioni.md`, sezioni 2 (wrapper distaccato),
 6 (liveness, terminazione confermata) e 3 (stato e comunicazione).
 
