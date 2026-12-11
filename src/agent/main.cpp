@@ -4,28 +4,35 @@
  *
  * Serves the liveness endpoint `GET /health` over TLS, which the dispatcher
  * polls to decide whether this machine is reachable, and `POST
- * /runs/{attemptId}/start`, which admits a run idempotently (launching the
- * process is not implemented yet). A background monitor keeps run states in
- * line with the wrapper files while the agent runs. TLS is mandatory: the agent refuses to
- * start without a certificate and private key. On SIGINT or
- * SIGTERM the agent enters the `DRAINING` state: it keeps answering `/health`
- * with that state for a short grace window, so the dispatcher can see the
- * announced shutdown, then closes the listener. Run states and the event log
- * are added in later versions.
+ * /runs/{attemptId}/start`, which admits a run idempotently and launches its
+ * job through the detached `peacock_wrapper` executable. A background monitor
+ * keeps run states in line with the wrapper files while the agent runs. TLS is
+ * mandatory: the agent refuses to start without a certificate and private key.
+ * On SIGINT or SIGTERM the agent enters the `DRAINING` state: it keeps answering
+ * `/health` with that state for a short grace window, so the dispatcher can see
+ * the announced shutdown, then closes the listener. The event log is added in a
+ * later version.
  */
 #include <httplib.h>
 
 #include "Peacock/AttemptRecovery.hpp"
+#include "Peacock/JobSpec.hpp"
 #include "Peacock/RunRegistry.hpp"
+
+#include <TK4CPP/Process.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <expected>
+#include <filesystem>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #ifndef PEACOCK_VERSION
 #define PEACOCK_VERSION "0.0.0"
@@ -39,6 +46,9 @@ constexpr int kDefaultPort = 8080;
 /// Time during which `/health` keeps answering `DRAINING` before the listener closes.
 /// Initial value, to be calibrated against the dispatcher poll interval.
 constexpr std::chrono::seconds kDrainGrace{2};
+
+/// How long a start request waits for the wrapper to record the job's identity.
+constexpr std::chrono::seconds kLaunchConfirmTimeout{5};
 
 /// Set from the signal handler; only sig_atomic_t is written there.
 volatile std::sig_atomic_t g_shutdownRequested = 0;
@@ -57,6 +67,7 @@ struct Options {
     std::string certPath;      ///< PEM certificate; required.
     std::string keyPath;       ///< PEM private key; required.
     std::string runsDir = "peacock-runs";  ///< Root of the per-attempt run registry.
+    std::string templatesDir = "peacock-templates";  ///< Root of the job templates.
     long orphanTimeoutSeconds = 60;        ///< Age after which a stateless start lock is ORPHANED_START.
     long pollMilliseconds = 1000;          ///< Interval of the background state monitor.
 };
@@ -94,8 +105,8 @@ bool parseArgs(int argc, char** argv, Options& out) {
     bool portSeen = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--cert" || arg == "--key" || arg == "--runs-dir" || arg == "--orphan-timeout" ||
-            arg == "--poll-ms") {
+        if (arg == "--cert" || arg == "--key" || arg == "--runs-dir" || arg == "--templates-dir" ||
+            arg == "--orphan-timeout" || arg == "--poll-ms") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -106,6 +117,8 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.keyPath = value;
             } else if (arg == "--runs-dir") {
                 out.runsDir = value;
+            } else if (arg == "--templates-dir") {
+                out.templatesDir = value;
             } else {
                 char* end = nullptr;
                 const long number = std::strtol(value.c_str(), &end, 10);
@@ -154,6 +167,83 @@ std::pair<const char*, int> describeOutcome(peacock::StartOutcome outcome) {
 }
 
 /**
+ * @brief Escapes a string for use inside a JSON string literal.
+ * @param text Text to escape.
+ * @return The escaped text, without surrounding quotes.
+ */
+std::string jsonEscape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buffer[8];
+                    std::snprintf(buffer, sizeof(buffer), "\\u%04x", static_cast<unsigned char>(c));
+                    out += buffer;
+                } else {
+                    out.push_back(c);
+                }
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief Builds a JSON error body.
+ * @param message Human-readable reason.
+ * @return `{"error":"<message>"}`, escaped.
+ */
+std::string errorBody(std::string_view message) {
+    return R"({"error":")" + jsonEscape(message) + R"("})";
+}
+
+/**
+ * @brief Starts the detached wrapper for one attempt.
+ * @details The wrapper owns the job from here on. Its diagnostics go to `wrapper.log` in the attempt directory.
+ * @param wrapper Path of the peacock_wrapper executable.
+ * @param attemptDir Directory of the attempt, created by the registry.
+ * @param spec Expanded job.
+ * @return Nothing if the wrapper was started, otherwise the reason.
+ */
+std::expected<void, std::string> launchWrapper(const std::filesystem::path& wrapper,
+                                               const std::filesystem::path& attemptDir,
+                                               const peacock::JobSpec& spec) {
+    std::vector<std::string> arguments = {"--attempt-dir", attemptDir.string()};
+    if (!spec.workdir.empty()) {
+        arguments.push_back("--workdir");
+        arguments.push_back(spec.workdir);
+    }
+    arguments.emplace_back("--");
+    arguments.push_back(spec.command);
+    arguments.insert(arguments.end(), spec.args.begin(), spec.args.end());
+
+    TK4CPP::Process::DetachOptions detach;
+    detach.stderr_file = (attemptDir / "wrapper.log").string();
+    auto identity = TK4CPP::Process::Process::start_detached(wrapper.string(), arguments, detach);
+    if (!identity) {
+        return std::unexpected(identity.error().message);
+    }
+
+    // The wrapper records `identity` once the job runs. If it never appears, the job did not start:
+    // the request is reported as failed instead of accepted.
+    const auto deadline = std::chrono::steady_clock::now() + kLaunchConfirmTimeout;
+    std::error_code ec;
+    while (!std::filesystem::exists(attemptDir / "identity", ec)) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return std::unexpected("the job did not start; see wrapper.log in the attempt directory");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return {};
+}
+
+/**
  * @brief Returns the agent state reported by `/health`.
  * @return `DRAINING` after a shutdown request, `UP` otherwise.
  */
@@ -179,9 +269,19 @@ int main(int argc, char** argv) {
     if (!parseArgs(argc, argv, options)) {
         std::fprintf(stderr,
                      "usage: %s [port] --cert CERT.pem --key KEY.pem [--runs-dir DIR] "
-                     "[--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] (TLS is required)\n",
+                     "[--templates-dir DIR] [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] "
+                     "(TLS is required; peacock_wrapper must sit next to the agent)\n",
                      argv[0]);
         return 2;
+    }
+
+    std::error_code selfError;
+    const std::filesystem::path wrapperPath =
+        std::filesystem::read_symlink("/proc/self/exe", selfError).parent_path() / "peacock_wrapper";
+    if (selfError || !std::filesystem::exists(wrapperPath)) {
+        std::fprintf(stderr, "peacock_wrapper not found next to the agent (looked for %s)\n",
+                     wrapperPath.c_str());
+        return 1;
     }
 
     httplib::SSLServer server(options.certPath.c_str(), options.keyPath.c_str());
@@ -235,19 +335,40 @@ int main(int argc, char** argv) {
         body += "]";
         res.set_content(body, "application/json");
     });
-    server.Post(R"(/runs/([^/]+)/start)", [&registry](const httplib::Request& req,
-                                                       httplib::Response& res) {
+    server.Post(R"(/runs/([^/]+)/start)", [&](const httplib::Request& req, httplib::Response& res) {
         const std::string attemptId = req.matches[1];
+
+        // The body is validated before admission, so a rejected request leaves no lock behind.
+        const auto spec = peacock::parseJobRequest(req.body, options.templatesDir);
+        if (!spec) {
+            res.status = 400;
+            res.set_content(errorBody(spec.error().message), "application/json");
+            return;
+        }
+        if (!spec->workdir.empty() && !std::filesystem::is_directory(spec->workdir)) {
+            res.status = 400;
+            res.set_content(errorBody("workdir does not exist"), "application/json");
+            return;
+        }
+
         const auto result = registry.start(attemptId);
         if (!result) {
             const bool invalid =
                 result.error().code == peacock::RunRegistryErrorCode::InvalidAttemptId;
             res.status = invalid ? 400 : 500;
-            res.set_content(R"({"error":")" +
-                                std::string(invalid ? "invalid attemptId" : "registry error") +
-                                R"("})",
+            res.set_content(errorBody(invalid ? "invalid attemptId" : "registry error"),
                             "application/json");
             return;
+        }
+        if (result->outcome == peacock::StartOutcome::Created) {
+            // The lock was created by this request; the job starts only now, once.
+            const auto launched =
+                launchWrapper(wrapperPath, std::filesystem::path(options.runsDir) / attemptId, *spec);
+            if (!launched) {
+                res.status = 500;
+                res.set_content(errorBody("launch failed: " + launched.error()), "application/json");
+                return;
+            }
         }
         const auto [name, status] = describeOutcome(result->outcome);
         res.status = status;

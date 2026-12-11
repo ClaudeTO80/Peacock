@@ -10,7 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(PEACOCK_BUILD_TESTS "Build the Peacock unit tests" ON)
-option(PEACOCK_BUILD_AGENT "Build the Peacock agent executable" ON)
+option(PEACOCK_BUILD_AGENT "Build the Peacock agent and wrapper executables" ON)
 
 # Third-party: cpp-httplib (header-only HTTP server/client), pinned as a submodule.
 # The agent is TLS-only, so configuration fails if OpenSSL is not found.
@@ -20,21 +20,44 @@ set(HTTPLIB_TEST OFF CACHE BOOL "" FORCE)
 set(HTTPLIB_COMPILE OFF CACHE BOOL "" FORCE)
 add_subdirectory(3rdParty/cpp-httplib EXCLUDE_FROM_ALL)
 
+# TK4CPP modules, built from the submodule as static libraries only.
+# Process runs the jobs; JSON parses request bodies with the picojson backend,
+# which is header-only and must be initialised in the submodule (3rdParty/tk4cpp/3rdParty/picojson).
+set(TK4CPP_CXX_STANDARD 23 CACHE STRING "" FORCE)
+set(TK4CPP_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(TK4CPP_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(TK4CPP_PROCESS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(TK4CPP_PROCESS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(TK4CPP_PROCESS_INSTALL OFF CACHE BOOL "" FORCE)
+set(TK4CPP_JSON_BACKEND PICOJSON CACHE STRING "" FORCE)
+set(TK4CPP_THIRD_PARTY_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}/3rdParty/tk4cpp/3rdParty" CACHE PATH "" FORCE)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/3rdParty/tk4cpp/cmake")
+include(TK4CPPModule)
+add_subdirectory(3rdParty/tk4cpp/modules/Process)
+add_subdirectory(3rdParty/tk4cpp/modules/JSON)
+
 add_library(peacock_core
     src/EventLog.cpp
     src/RunRegistry.cpp
-    src/AttemptRecovery.cpp)
+    src/AttemptRecovery.cpp
+    src/AtomicFile.cpp
+    src/JobSpec.cpp)
 target_include_directories(peacock_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>)
+target_link_libraries(peacock_core PRIVATE TK4CPP::JSON)
 target_compile_options(peacock_core PRIVATE -Wall -Wextra -Wpedantic)
 
 if(PEACOCK_BUILD_AGENT)
     add_executable(peacock_agent src/agent/main.cpp)
-    target_link_libraries(peacock_agent PRIVATE peacock_core httplib::httplib)
+    target_link_libraries(peacock_agent PRIVATE peacock_core httplib::httplib TK4CPP::Process)
     target_compile_definitions(peacock_agent PRIVATE PEACOCK_VERSION="${PROJECT_VERSION}")
     target_compile_options(peacock_agent PRIVATE -Wall -Wextra -Wpedantic)
+
+    add_executable(peacock_wrapper src/wrapper/main.cpp)
+    target_link_libraries(peacock_wrapper PRIVATE peacock_core TK4CPP::Process)
+    target_compile_options(peacock_wrapper PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 if(PEACOCK_BUILD_TESTS)
@@ -54,4 +77,14 @@ if(PEACOCK_BUILD_TESTS)
     target_link_libraries(peacock_attempt_recovery_tests PRIVATE peacock_core)
     target_compile_options(peacock_attempt_recovery_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME attempt_recovery COMMAND peacock_attempt_recovery_tests)
+
+    add_executable(peacock_job_spec_tests tests/job_spec_test.cpp)
+    target_link_libraries(peacock_job_spec_tests PRIVATE peacock_core)
+    target_compile_options(peacock_job_spec_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME job_spec COMMAND peacock_job_spec_tests)
+
+    if(PEACOCK_BUILD_AGENT)
+        add_test(NAME wrapper_smoke
+                 COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/wrapper_smoke.sh $<TARGET_FILE:peacock_wrapper>)
+    endif()
 endif()
