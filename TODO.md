@@ -82,7 +82,9 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 
 ## Qualità e rilascio
 
-- [ ] Build con Clang 18 e con `libc++` (non verificato).
+- [x] Build con Clang 19 e libstdc++ in Debug, `-Werror`: `ctest` 12/12, ASan + UBSan 12/12, ThreadSanitizer 12/12 senza segnalazioni. I binari sono verificati strumentati (simboli `__asan_` e `__tsan_` presenti).
+- [ ] Clang 18 non è utilizzabile con questo codice. Con libstdc++ 13 `std::expected` è disabilitato, perché Clang 18 definisce `__cpp_concepts` come `201907L` e libstdc++ richiede `202002L`. Con libc++ 18 manca `std::stop_token`, usato da `TK4CPP/Process.hpp`. Non è un bug di Peacock.
+- [ ] Build con `libc++`: non riuscita. Il libc++ di Ubuntu per LLVM 18 e 19 definisce `_LIBCPP_HAS_NO_EXPERIMENTAL_STOP_TOKEN`, quindi `std::stop_token` manca. Da provare con LLVM 20 o con una libc++ compilata a parte. In alternativa, `TK4CPP::Process` potrebbe non usare `std::stop_token` per `run_sync`, ma è una modifica del submodule, da fare a monte.
 - [ ] Build su Windows (non verificato).
 - [ ] Regole di installazione e `PeacockConfig.cmake` con `find_package(Peacock)`.
 - [ ] Test con GoogleTest, se si decide di adottarlo al posto dell'harness minimale.
