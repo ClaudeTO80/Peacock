@@ -77,7 +77,7 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [x] Coda dei job (branch `feature/queue`): ammissione in `QUEUED` con `attempt.json`; lancio dal monitor con `--max-jobs`; punteggio = `priority` + attesa / `--aging-minutes`; memoria con `ramMb` (obbligatorio nel template) e margine max(10%, 1 GiB); backfill e prenotazione dopo `--reserve-after-minutes`; `cancel` su `QUEUED` → `CANCELLED` senza lancio; coda ripresa dopo riavvio. Verificato: unit test (`queue`) e scenario HTTPS con max-jobs 1, cancel in coda, rifiuto `ramMb` eccessivo, riavvio con job in coda.
 - [ ] Coda: calibrare `--aging-minutes`, `--reserve-after-minutes` e il margine di memoria su carico reale. Non verificato: più agenti, prenotazione in scenario lungo, `ramMb` misurato invece che dichiarato.
 - [x] Lock della coda non tenuto durante i lanci (vedi "Fatto dopo 0.1.0").
-- [ ] Coda: i lanci restano sequenziali nel thread monitor (fino a 5 s per job che non parte); con molti job che falliscono il monitor ritarda i lanci successivi.
+- [x] Coda: i lanci restano sequenziali nel thread monitor, per scelta. Costo misurato: 5,6–5,7 s per il job valido dietro un lancio fallito (`tests/agent_launch_backlog.sh`). Controllo: `START_FAIL` libera lo slot, verificato anche con un mutante. Da ricalibrare se molti job falliscono in serie.
 - [x] Escape per `{`/`}` letterali nei template: `{{` e `}}` valgono una graffa letterale, una `}` isolata è rifiutata. Test in `job_spec_test.cpp` (esc/1, esc/2, esc/3).
 
 ## Qualità e rilascio
