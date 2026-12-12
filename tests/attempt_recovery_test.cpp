@@ -187,7 +187,8 @@ void testReconcileUpdatesEachAttemptFromItsWrapperFiles() {
     writeFile(root / "att-done" / "identity", "v1 4243 555\n");
     writeFile(root / "att-done" / "exitcode", "v1 0 EXITED\n");
     writeFile(root / "att-corrupt" / "identity", "v9 4244 555");
-    // att-nothing: no wrapper files at all, so its state stays ACCEPTED.
+    // att-nothing: ACCEPTED with no wrapper files. The launch was never confirmed, so it becomes START_FAIL
+    // and gets the cancel marker: after a restart nothing would ever launch or resolve it otherwise.
     // att-final: already TERMINATED, and its identity still looks alive but there is no exitcode.
     CHECK(registry.setState("att-final", "TERMINATED").has_value());
     writeFile(root / "att-final" / "identity", "v1 4245 555\n");
@@ -200,15 +201,38 @@ void testReconcileUpdatesEachAttemptFromItsWrapperFiles() {
     CHECK(report.has_value());
     if (report) {
         CHECK(report->examined == 6);
-        CHECK(report->updated == 4);  // running, done, corrupt, stateless
+        CHECK(report->updated == 5);  // running, done, corrupt, stateless, nothing
     }
 
     CHECK(storedState(registry, "att-running") == "RUNNING");
     CHECK(storedState(registry, "att-done") == "TERMINATED");
     CHECK(storedState(registry, "att-corrupt") == "CORRUPT");
-    CHECK(storedState(registry, "att-nothing") == "ACCEPTED");
+    CHECK(storedState(registry, "att-nothing") == "START_FAIL");
+    CHECK(std::filesystem::exists(root / "att-nothing" / "cancel_requested"));
     CHECK(storedState(registry, "att-final") == "TERMINATED");
     CHECK(storedState(registry, "att-stateless") == "RUNNING");
+}
+
+void testFailedStartIsNeverReportedRunning() {
+    // A START_FAIL attempt whose wrapper starts late: the job is stopped, the state stays START_FAIL until the
+    // exitcode is written, and then it becomes TERMINATED. RUNNING must never appear.
+    auto root = std::filesystem::temp_directory_path() / "peacock_attempt_recovery_tests" / "late";
+    std::filesystem::remove_all(root);
+    peacock::RunRegistry registry(root, std::chrono::seconds(3600));
+    CHECK(registry.start("late-1").has_value());
+    CHECK(registry.setState("late-1", "START_FAIL").has_value());
+    writeFile(root / "late-1" / "identity", "v1 4242 555\n");
+
+    auto report = peacock::reconcileRuns(registry, liveProcess(555));
+    CHECK(report.has_value());
+    CHECK(storedState(registry, "late-1") == "START_FAIL");
+    CHECK(std::filesystem::exists(root / "late-1" / "cancel_requested"));
+
+    // The wrapper stops the job and writes exitcode: the attempt is then final.
+    writeFile(root / "late-1" / "exitcode", "v1 -15 KILLED_BY_REQUEST\n");
+    report = peacock::reconcileRuns(registry, liveProcess(555));
+    CHECK(report.has_value());
+    CHECK(storedState(registry, "late-1") == "TERMINATED");
 }
 
 void testRepeatedReconcileFollowsTheRunToItsEnd() {
@@ -298,6 +322,7 @@ int main() {
     testCorruptIdentityIsCorrupt();
     testStateNames();
     testReconcileUpdatesEachAttemptFromItsWrapperFiles();
+    testFailedStartIsNeverReportedRunning();
     testRepeatedReconcileFollowsTheRunToItsEnd();
     testReconcileTurnsDeadProcessIntoNotConfirmed();
 #ifdef __linux__

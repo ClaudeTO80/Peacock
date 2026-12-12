@@ -24,6 +24,10 @@ Componenti presenti:
   `exitcode` in modo atomico. Il formato dei file è in `docs/Peacock-wrapper-formato-file.md`.
 - `peacock::recoverAttempt` e `reconcileRuns` — ricostruiscono lo stato dei tentativi dai
   file del wrapper. Stati possibili: `RUNNING`, `TERMINATED` (finale), `NOT_CONFIRMED`, `CORRUPT`.
+  Un tentativo `ACCEPTED` senza `identity` né `exitcode` è un lancio non confermato (l'agente si è
+  fermato prima che il wrapper scrivesse `identity`): riceve il marcatore `cancel_requested` e diventa
+  `START_FAIL`. Un `START_FAIL` resta tale fino all'`exitcode`: se il suo job compare, viene fermato e non
+  è mai riportato `RUNNING`. Test: `tests/agent_late_wrapper_restart.sh` e il caso `testFailedStartIsNeverReportedRunning`.
 - `peacock_agent` — agente HTTPS che ascolta solo su `127.0.0.1`:
   - `GET /health` → `UP`, oppure `DRAINING` per 2 s dopo SIGINT/SIGTERM;
   - `POST /runs/{attemptId}/start` → valida il body, ammette il tentativo in modo idempotente
@@ -188,7 +192,7 @@ del 12 dicembre 2026, sul ramo `fix/agent-launch-durability` (commit `2a3ffed`),
 | GCC 13.3, Debug, `-Werror`, Ninja | build OK; `ctest` 5/5 passati; `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; `job_spec`: 31; tutti 0 falliti; `wrapper_smoke`: 4 gruppi di controlli sul wrapper |
 | GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 5/5 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
 | GCC 13.3, ThreadSanitizer | non rieseguito su questo ramo; l'ultima esecuzione risale al ramo precedente |
-| Stato corrente, 12 dicembre 2026, `fix/agent-launch-durability` (`2a3ffed`) | GCC 13.3, Debug, `-Werror`: `ctest` 11/11 passati, con `agent_late_start`, `agent_responsive`, `agent_e2e`, `agent_cancel_early` e `agent_launch_backlog`; GCC 13.3 con ASan + UBSan: `ctest` 11/11 passati, nessun report. `agent_e2e` è stato verificato anche su una copia senza il limite di slot: 7 controlli falliscono, come atteso. Il conteggio dei controlli delle suite unitarie non è rieseguito in questa riga |
+| Stato corrente, 12 dicembre 2026, `fix/agent-launch-durability` (`2a3ffed`) | GCC 13.3, Debug, `-Werror`: `ctest` 12/12 passati, con `agent_late_start`, `agent_responsive`, `agent_e2e`, `agent_cancel_early`, `agent_launch_backlog` e `agent_late_wrapper_restart`; `attempt_recovery`: 71 controlli, 0 falliti; GCC 13.3 con ASan + UBSan: `ctest` 12/12 passati, nessun report. `agent_e2e` è stato verificato anche su una copia senza il limite di slot: 7 controlli falliscono, come atteso. Il conteggio dei controlli delle suite unitarie non è rieseguito in questa riga |
 | Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL`; retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 | Coda, unit (`queue`) | selezione per punteggio, FIFO a parità, slot, backfill, prenotazione, invecchiamento, contabilità della memoria, parsing di `/proc/meminfo`, round-trip di `attempt.json` |
 | Agente end-to-end con coda, HTTPS, `--max-jobs 1` | un job in esecuzione e uno in coda: il secondo parte solo dopo il primo; `cancel` su `QUEUED` → `CANCELLED`, mai lanciato (nessun `identity`); `ramMb` oltre la capacità → `400`; riavvio con un job in coda: resta `QUEUED` e parte dopo l'annullamento di quello in esecuzione. Automatizzato in `tests/agent_e2e.sh` |
@@ -210,8 +214,9 @@ include/Peacock/SystemMemory.hpp    MemTotal e MemAvailable da /proc/meminfo
 include/Peacock/RunRegistry.hpp     registro dei tentativi, ammissione idempotente
 src/agent/main.cpp                  agente HTTPS
 src/wrapper/main.cpp                wrapper distaccato che possiede il job
-tests/                              test unitari (harness minimale), smoke test del wrapper e test
-                                    di agente: agent_late_start.sh, agent_responsive.sh, agent_e2e.sh
+tests/                              test unitari (harness minimale), smoke test del wrapper e test di agente:
+                                    agent_late_start, agent_responsive, agent_e2e, agent_cancel_early,
+                                    agent_launch_backlog, agent_late_wrapper_restart (script .sh)
 docs/                               documenti di design e formato dei file
 3rdParty/cpp-httplib                submodule, tag v0.70.0
 3rdParty/tk4cpp                     submodule TK4CPP (non modificare)

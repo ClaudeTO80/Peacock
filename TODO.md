@@ -30,7 +30,7 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [ ] Invio al centrale dei cambi di stato (oggi lo stato resta solo sul nodo agente).
 - [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
 - [x] Test del cancel prima di `identity`: `tests/agent_cancel_early.sh` (202, `TERMINATED` / `KILLED_BY_REQUEST`, nessun processo residuo).
-- [ ] Wrapper in ritardo dopo un riavvio dell'agente con un tentativo `ACCEPTED` senza `identity`: capire se il marcatore `cancel_requested` basta o serve una verifica di `START_FAIL` alla riconciliazione.
+- [x] Wrapper in ritardo dopo un riavvio dell'agente con un tentativo `ACCEPTED` senza `identity`. Prima: il tentativo restava `ACCEPTED` per sempre (occupava uno slot) e, se il wrapper arrivava dopo, passava a `RUNNING` con il job vivo. Ora: `ACCEPTED` senza file diventa `START_FAIL` con `cancel_requested`; un `START_FAIL` non diventa mai `RUNNING`, e il suo job viene fermato. Test: `tests/agent_late_wrapper_restart.sh` (fallisce sul codice precedente) e `testFailedStartIsNeverReportedRunning`.
 
 ## Fatto dopo 0.1.0 (ramo `fix/agent-launch-durability`)
 

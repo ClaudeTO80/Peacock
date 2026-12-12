@@ -4,6 +4,8 @@
  */
 #include "Peacock/AttemptRecovery.hpp"
 
+#include "Peacock/AtomicFile.hpp"
+
 #include <charconv>
 #include <cstddef>
 #include <fstream>
@@ -19,6 +21,7 @@ namespace {
 constexpr std::string_view kVersion = "v1";
 constexpr const char* kIdentityFile = "identity";
 constexpr const char* kExitCodeFile = "exitcode";
+constexpr const char* kCancelFile = "cancel_requested";
 
 /**
  * @brief Index of the starttime among the fields that follow `comm` in /proc/<pid>/stat.
@@ -206,7 +209,39 @@ std::expected<ReconcileReport, RunRegistryError> reconcileRuns(RunRegistry& regi
         if (run.state == "TERMINATED") {
             continue;
         }
-        const Recovery recovery = recoverAttempt(registry.root() / run.attemptId, probe);
+        const std::filesystem::path attemptDir = registry.root() / run.attemptId;
+        const Recovery recovery = recoverAttempt(attemptDir, probe);
+
+        // ACCEPTED with no identity and no exitcode: the launch was never confirmed, because the agent stopped
+        // before the wrapper wrote identity. The wrapper may still be alive and start the job later, so the cancel
+        // marker is written first: if the job starts, the wrapper stops it. Only then is START_FAIL recorded, which
+        // frees the slot. The reverse order would let a late job run while the state says it has failed.
+        if (run.state == "ACCEPTED" && recovery.outcome == RecoveryOutcome::NotStarted) {
+            if (const auto marked = writeFileAtomic(attemptDir / kCancelFile, ""); !marked) {
+                return std::unexpected(RunRegistryError{RunRegistryErrorCode::IoError,
+                                                        "cannot mark unconfirmed launch: " + marked.error()});
+            }
+            const auto failed = registry.setState(run.attemptId, "START_FAIL");
+            if (!failed) {
+                return std::unexpected(failed.error());
+            }
+            ++report.updated;
+            continue;
+        }
+
+        // START_FAIL is a declared failure: it stays until the exitcode is written. If a job for it shows up
+        // (a wrapper that started late), the job is stopped and is never reported RUNNING.
+        if (run.state == "START_FAIL" && recovery.outcome != RecoveryOutcome::Terminated) {
+            std::error_code ec;
+            if (recovery.identity && !std::filesystem::exists(attemptDir / kCancelFile, ec)) {
+                if (const auto marked = writeFileAtomic(attemptDir / kCancelFile, ""); !marked) {
+                    return std::unexpected(RunRegistryError{RunRegistryErrorCode::IoError,
+                                                            "cannot stop job of failed start: " + marked.error()});
+                }
+            }
+            continue;
+        }
+
         const std::string_view target = stateName(recovery.outcome);
         if (target.empty() || target == run.state) {
             continue;

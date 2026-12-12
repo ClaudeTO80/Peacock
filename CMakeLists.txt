@@ -114,5 +114,9 @@ if(PEACOCK_BUILD_TESTS)
                  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_launch_backlog.sh
                          $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>)
         set_tests_properties(agent_launch_backlog PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME agent_late_wrapper_restart
+                 COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_late_wrapper_restart.sh
+                         $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>)
+        set_tests_properties(agent_late_wrapper_restart PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()

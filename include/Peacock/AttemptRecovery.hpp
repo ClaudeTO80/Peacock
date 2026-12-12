@@ -134,9 +134,13 @@ struct ReconcileReport {
 /**
  * @brief Brings the stored state of every attempt in line with its wrapper files.
  *
- * Run at agent startup, before the server accepts requests. A TERMINATED
+ * Run at agent startup and then on every monitor pass. A TERMINATED
  * attempt is final and is never rewritten. Other attempts are recomputed.
- * An attempt with no wrapper files is left unchanged.
+ * An attempt with no wrapper files is left unchanged, except that an ACCEPTED
+ * attempt with no identity and no exitcode is an unconfirmed launch: it gets the
+ * cancel marker (so a wrapper that starts late stops its job) and becomes START_FAIL.
+ * A START_FAIL attempt stays START_FAIL until its exitcode is written; a job that
+ * appears for it is stopped and is never reported RUNNING.
  *
  * @param registry Registry whose attempts are reconciled.
  * @param probe Liveness check for process identities.
