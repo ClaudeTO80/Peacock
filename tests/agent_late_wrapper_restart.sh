@@ -102,6 +102,19 @@ done
 [ "$(state_of)" = "ACCEPTED" ] || fail "attempt is '$(state_of)', expected ACCEPTED before the crash"
 [ -e "$TMP/runs/late-1/identity" ] && fail "identity exists before the crash; the window was missed"
 
+# The scenario needs the launch to have passed its go byte: the wrapper must already be a process, sleeping in
+# its stub. Killing the agent earlier, inside start_detached(), aborts the launch and the job never starts, which
+# is a different case. ACCEPTED alone does not guarantee this, because the agent launches the wrapper afterwards.
+wrapper_up=0
+for _ in $(seq 1 100); do
+    if pgrep -f -- "--attempt-dir $TMP/runs/late-1" >/dev/null 2>&1; then
+        wrapper_up=1
+        break
+    fi
+    sleep 0.1
+done
+[ "$wrapper_up" -eq 1 ] || fail "the wrapper did not start before the crash; the launch was aborted"
+
 # Crash the agent while the launch is unconfirmed, then restart it.
 kill -KILL "$AGENT_PID" 2>/dev/null
 wait "$AGENT_PID" 2>/dev/null
