@@ -29,6 +29,16 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Aggiornamento in tempo reale: un thread monitor riconcilia ogni `--poll-ms` (default 1000 ms, da calibrare). Misurato con poll 200 ms: RUNNING in 149–219 ms, TERMINATED in 140 ms, NOT_CONFIRMED in 225 ms (una prova per transizione, non statistica). Thread sanitizer: 0 segnalazioni.
 - [ ] Invio al centrale dei cambi di stato (oggi lo stato resta solo sul nodo agente).
 - [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
+- [ ] Test del cancel prima di `identity`: il job viene avviato e subito terminato, senza test che lo verifichi.
+- [ ] Wrapper in ritardo dopo un riavvio dell'agente con un tentativo `ACCEPTED` senza `identity`: capire se il marcatore `cancel_requested` basta o serve una verifica di `START_FAIL` alla riconciliazione.
+
+## Fatto dopo 0.1.0 (ramo `fix/agent-launch-durability`)
+
+- [x] `RunRegistry::writeAtomically` delega a `writeFileAtomic`: `fsync` prima del rename. Lo stato non può più restare vuoto dopo una caduta di corrente. Non riprodotto con una caduta reale: la correzione deriva dalla lettura del codice.
+- [x] Errori di `setState` nel monitor non più ignorati: un nuovo tentativo, poi messaggio su stderr con l'id del tentativo (`recordState`).
+- [x] Lancio in ritardo: se il wrapper parte dopo i 5 s, l'agente scrive `cancel_requested` e il job termina (`TERMINATED`, `KILLED_BY_REQUEST`). Prima, il tentativo passava a `RUNNING` con il job ancora vivo. Test: `tests/agent_late_start.sh`, che fallisce senza la correzione.
+- [x] Lancio fuori dal lock della coda: `planDispatch` sceglie sotto lock, `runLaunches` avvia i wrapper senza. Un `/cancel` durante un lancio lento risponde in 0,05 s (prima 5,0 s e `409`). Test: `tests/agent_responsive.sh`.
+- [x] Test end-to-end dell'agente in `ctest`: coda con `--max-jobs 1`, cancel di job in coda e in esecuzione, riavvio con job in coda. Test: `tests/agent_e2e.sh`, che fallisce con il limite di slot ignorato.
 
 ## Dipendenze da TK4CPP
 
@@ -66,7 +76,8 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [x] Endpoint `POST /runs/{attemptId}/cancel` per job `ACCEPTED` o `RUNNING`: scrive `cancel_requested`, il wrapper termina il job con `KILLED_BY_REQUEST`. `409` per stati terminali, `404` per id inesistenti. Il caso "cancel prima di `identity`" non ha test automatici.
 - [x] Coda dei job (branch `feature/queue`): ammissione in `QUEUED` con `attempt.json`; lancio dal monitor con `--max-jobs`; punteggio = `priority` + attesa / `--aging-minutes`; memoria con `ramMb` (obbligatorio nel template) e margine max(10%, 1 GiB); backfill e prenotazione dopo `--reserve-after-minutes`; `cancel` su `QUEUED` → `CANCELLED` senza lancio; coda ripresa dopo riavvio. Verificato: unit test (`queue`) e scenario HTTPS con max-jobs 1, cancel in coda, rifiuto `ramMb` eccessivo, riavvio con job in coda.
 - [ ] Coda: calibrare `--aging-minutes`, `--reserve-after-minutes` e il margine di memoria su carico reale. Non verificato: più agenti, prenotazione in scenario lungo, `ramMb` misurato invece che dichiarato.
-- [ ] Coda: un lancio è sincrono nel monitor (fino a 5 s per job che non parte); con molti job che falliscono il monitor ritarda la riconciliazione.
+- [x] Lock della coda non tenuto durante i lanci (vedi "Fatto dopo 0.1.0").
+- [ ] Coda: i lanci restano sequenziali nel thread monitor (fino a 5 s per job che non parte); con molti job che falliscono il monitor ritarda i lanci successivi.
 - [ ] Escape per `{`/`}` letterali nei template (oggi non esiste).
 
 ## Qualità e rilascio

@@ -30,7 +30,8 @@ Componenti presenti:
     e lo mette in coda in stato `QUEUED`. Risposta `202` alla prima ammissione, `200` alle
     successive (il job non viene rimesso in coda). Un job che non può mai entrare in memoria
     (`ramMb` oltre la capacità utile) è rifiutato con `400`. Il lancio avviene dalla coda, vedi sotto;
-    se il job non risulta avviato entro 5 s, il tentativo passa a `START_FAIL`;
+    se il job non risulta avviato entro 5 s, il tentativo passa a `START_FAIL` e, se il wrapper arriva
+    in ritardo, il job viene terminato;
   - `POST /runs/{attemptId}/cancel` → un job `QUEUED` passa a `CANCELLED` senza mai essere lanciato
     (`200`). Un job in stato `ACCEPTED` o `RUNNING` viene annullato: scrive il
     marcatore `cancel_requested`, il wrapper termina il job e lo stato diventa `TERMINATED` con
@@ -82,11 +83,14 @@ I file scritti per ogni tentativo sono in `<runs-dir>/<attemptId>/`:
 
 Limiti noti:
 
-- Un job che non parte entro 5 s viene chiuso come `START_FAIL`. Se il wrapper impiega più di
-  5 s e il job parte dopo, il monitor riporta `RUNNING`: il tempo di conferma è una scelta da
-  calibrare.
+- Un job che non parte entro 5 s viene chiuso come `START_FAIL`. Se il wrapper arriva dopo quel
+  limite, l'agente scrive `cancel_requested` e il job viene terminato (`TERMINATED`, `KILLED_BY_REQUEST`):
+  lo copre `tests/agent_late_start.sh`. Il tempo di conferma di 5 s resta da calibrare.
 - Il cancel su un job appena ammesso, prima che il wrapper registri `identity`, è accettato; il
   job viene avviato e subito terminato. Questo caso non è coperto da test automatici.
+- I lanci sono sequenziali nel thread monitor: con molti job che non partono, ciascuno può ritardare
+  il successivo fino a 5 s. Il lock della coda non viene più tenuto durante i lanci, quindi `/cancel`
+  e `/start` restano rapidi (`tests/agent_responsive.sh`).
 - Coda: vedi la sezione successiva. La coda è in memoria solo per il calcolo; il suo stato è nei file,
   quindi sopravvive a un riavvio dell'agente.
 
@@ -94,7 +98,8 @@ Limiti noti:
 
 Un job ammesso entra in `QUEUED` con il file `attempt.json` (comando, argomenti, `workdir`, `ramMb`,
 `priority`, istante di ammissione). Il monitor, ogni `--poll-ms`, lancia i job che lo scheduler sceglie
-(`src/Scheduler.cpp`, funzione pura `selectDispatch`):
+(`src/Scheduler.cpp`, funzione pura `selectDispatch`). La scelta e il passaggio a `ACCEPTED` avvengono
+sotto il lock della coda; i lanci dei wrapper avvengono dopo averlo rilasciato:
 
 - punteggio = `priority` del template + minuti di attesa / `--aging-minutes` (default 10): un job che
   aspetta guadagna un punto ogni 10 minuti e non può essere superato per sempre da lavoro più recente;
@@ -170,16 +175,19 @@ Il certificato deve avere `127.0.0.1` come SAN per essere accettato da curl su q
 
 ## Verifiche eseguite
 
-Verificato il 11 dicembre 2026 su GCC 13.3 (Ubuntu), sul ramo `feature/run-launch`.
+Verificato il 11 dicembre 2026 su GCC 13.3 (Ubuntu), sul ramo `feature/run-launch`. Le verifiche
+del 12 dicembre 2026, sul ramo `fix/agent-launch-durability` (commit `2a3ffed`), sono nella riga
+"Stato corrente" della tabella.
 
 | Configurazione | Risultato |
 |---|---|
 | GCC 13.3, Debug, `-Werror`, Ninja | build OK; `ctest` 5/5 passati; `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; `job_spec`: 31; tutti 0 falliti; `wrapper_smoke`: 4 gruppi di controlli sul wrapper |
 | GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 5/5 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
 | GCC 13.3, ThreadSanitizer | non rieseguito su questo ramo; l'ultima esecuzione risale al ramo precedente |
+| Stato corrente, 12 dicembre 2026, `fix/agent-launch-durability` (`2a3ffed`) | GCC 13.3, Debug, `-Werror`: `ctest` 9/9 passati, con `agent_late_start`, `agent_responsive` e `agent_e2e`; GCC 13.3 con ASan + UBSan: `ctest` 9/9 passati, nessun report. `agent_e2e` è stato verificato anche su una copia senza il limite di slot: 7 controlli falliscono, come atteso. Il conteggio dei controlli delle suite unitarie non è rieseguito in questa riga |
 | Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL`; retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 | Coda, unit (`queue`) | selezione per punteggio, FIFO a parità, slot, backfill, prenotazione, invecchiamento, contabilità della memoria, parsing di `/proc/meminfo`, round-trip di `attempt.json` |
-| Agente end-to-end con coda, HTTPS, `--max-jobs 1` | un job in esecuzione e uno in coda: il secondo parte solo dopo il primo; `cancel` su `QUEUED` → `CANCELLED`, mai lanciato (nessun `identity`); `ramMb` oltre la capacità → `400`; riavvio con un job in coda: resta `QUEUED` e parte dopo l'annullamento di quello in esecuzione |
+| Agente end-to-end con coda, HTTPS, `--max-jobs 1` | un job in esecuzione e uno in coda: il secondo parte solo dopo il primo; `cancel` su `QUEUED` → `CANCELLED`, mai lanciato (nessun `identity`); `ramMb` oltre la capacità → `400`; riavvio con un job in coda: resta `QUEUED` e parte dopo l'annullamento di quello in esecuzione. Automatizzato in `tests/agent_e2e.sh` |
 
 Non verificato: Clang, Windows, macOS, installazione del pacchetto (`find_package`) — le regole
 di installazione non sono ancora scritte. Non verificato il comportamento di `start_detached` con
@@ -198,7 +206,8 @@ include/Peacock/SystemMemory.hpp    MemTotal e MemAvailable da /proc/meminfo
 include/Peacock/RunRegistry.hpp     registro dei tentativi, ammissione idempotente
 src/agent/main.cpp                  agente HTTPS
 src/wrapper/main.cpp                wrapper distaccato che possiede il job
-tests/                              test unitari (harness minimale) e smoke test del wrapper
+tests/                              test unitari (harness minimale), smoke test del wrapper e test
+                                    di agente: agent_late_start.sh, agent_responsive.sh, agent_e2e.sh
 docs/                               documenti di design e formato dei file
 3rdParty/cpp-httplib                submodule, tag v0.70.0
 3rdParty/tk4cpp                     submodule TK4CPP (non modificare)
