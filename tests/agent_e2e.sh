@@ -25,6 +25,14 @@ done
 
 TMP=$(mktemp -d) || exit 1
 AGENT_PID=""
+# Client certificate for mutual TLS. It is self-signed and passed to the agent as its client CA.
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/client-key.pem" -out "$TMP/client.pem" -days 1 \
+    -subj "/CN=peacock-test-client" >/dev/null 2>&1 || {
+    echo "agent_e2e.sh: cannot create client certificate" >&2
+    exit 1
+}
+TLS_ARGS="--cacert $TMP/cert.pem --cert $TMP/client.pem --key $TMP/client-key.pem"
+
 PORT=$((20000 + $$ % 20000))
 base="https://127.0.0.1:$PORT"
 
@@ -63,12 +71,12 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/key.pem" -out "$TMP/cert
 }
 
 start_agent() {
-    "$TMP/bin/peacock_agent" "$PORT" --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
+    "$TMP/bin/peacock_agent" "$PORT" --cert "$TMP/cert.pem" --key "$TMP/key.pem" --client-ca "$TMP/client.pem" \
         --runs-dir "$TMP/runs" --templates-dir "$TMP/templates" --poll-ms 200 --max-jobs 1 \
         >>"$TMP/agent.log" 2>&1 &
     AGENT_PID=$!
     for _ in $(seq 1 50); do
-        if curl -s --cacert "$TMP/cert.pem" "$base/health" >/dev/null 2>&1; then
+        if curl -s $TLS_ARGS "$base/health" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.1
@@ -89,10 +97,10 @@ api() {
     path="$2"
     body="${3:-}"
     if [ -n "$body" ]; then
-        curl -s -o "$TMP/body" -w '%{http_code}' --cacert "$TMP/cert.pem" -X "$method" "$base$path" \
+        curl -s -o "$TMP/body" -w '%{http_code}' $TLS_ARGS -X "$method" "$base$path" \
             -H 'Content-Type: application/json' -d "$body"
     else
-        curl -s -o "$TMP/body" -w '%{http_code}' --cacert "$TMP/cert.pem" -X "$method" "$base$path"
+        curl -s -o "$TMP/body" -w '%{http_code}' $TLS_ARGS -X "$method" "$base$path"
     fi
 }
 
