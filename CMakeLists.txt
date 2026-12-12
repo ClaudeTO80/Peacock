@@ -11,6 +11,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(PEACOCK_BUILD_TESTS "Build the Peacock unit tests" ON)
 option(PEACOCK_BUILD_AGENT "Build the Peacock agent and wrapper executables" ON)
+option(PEACOCK_BUILD_DISPATCH "Build the Peacock dispatcher client (peacock_dispatch)" ON)
 
 # Third-party: cpp-httplib (header-only HTTP server/client), pinned as a submodule.
 # The agent is TLS-only, so configuration fails if OpenSSL is not found.
@@ -61,6 +62,17 @@ if(PEACOCK_BUILD_AGENT)
     add_executable(peacock_wrapper src/wrapper/main.cpp)
     target_link_libraries(peacock_wrapper PRIVATE peacock_core TK4CPP::Process)
     target_compile_options(peacock_wrapper PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(PEACOCK_BUILD_DISPATCH)
+    add_library(peacock_client STATIC src/dispatch/AgentClient.cpp)
+    target_include_directories(peacock_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(peacock_client PUBLIC httplib::httplib)
+    target_compile_options(peacock_client PRIVATE -Wall -Wextra -Wpedantic)
+
+    add_executable(peacock_dispatch src/dispatch/main.cpp)
+    target_link_libraries(peacock_dispatch PRIVATE peacock_client)
+    target_compile_options(peacock_dispatch PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 if(PEACOCK_BUILD_TESTS)
@@ -122,5 +134,11 @@ if(PEACOCK_BUILD_TESTS)
                  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_mtls.sh
                          $<TARGET_FILE:peacock_agent>)
         set_tests_properties(agent_mtls PROPERTIES SKIP_RETURN_CODE 77)
+        if(PEACOCK_BUILD_DISPATCH)
+            add_test(NAME dispatch_mtls
+                     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/dispatch_mtls.sh
+                             $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_dispatch>)
+            set_tests_properties(dispatch_mtls PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
     endif()
 endif()

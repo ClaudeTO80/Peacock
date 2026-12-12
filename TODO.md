@@ -51,6 +51,7 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [x] Modulo `Zip`: usa libzip (`find_package(libzip 1.11)` o vendored), non miniz. Il riferimento a miniz nelle note precedenti è errato.
 - [ ] Modulo `Zip`: testare zip64 con un file da 5 GB.
 - [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi (JSONCPP, PICOJSON o NLOHMANN).
+- [ ] Difetto in `TK4CPP::Process` (`start_detached`, `ProcessPosix.cpp`): il figlio prima di `exec` eredita il capo di scrittura della pipe `gate` e gli handler di segnale dell'agente. Se l'agente muore tra la `fork` e la scrittura del byte `g`, il figlio resta bloccato e ignora `SIGTERM`. Emerso con ASan su `agent_late_wrapper_restart`, che si blocca e lascia un processo orfano. Da correggere nel submodule, che qui non si modifica.
 
 ## Dispatcher
 
@@ -68,7 +69,7 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 
 ## Decisioni aperte
 
-- [x] Autenticazione reciproca tra dispatcher e agente, primo passo con mTLS: l'agente richiede `--client-ca` e rifiuta nell'handshake i client senza certificato firmato dal CA. Test: `tests/agent_mtls.sh`. Verificato con una mutazione che rimuove il CA: il test fallisce. Il dispatcher non è ancora implementato, quindi il lato client del dispatcher resta da fare. Il segreto condiviso non è previsto.
+- [x] Autenticazione reciproca tra dispatcher e agente, primo passo con mTLS: l'agente richiede `--client-ca` e rifiuta nell'handshake i client senza certificato firmato dal CA. Test: `tests/agent_mtls.sh`. Verificato con una mutazione che rimuove il CA: il test fallisce. Il client del dispatcher è `peacock_dispatch` (`src/dispatch/`), verificato da `tests/dispatch_mtls.sh`. Il dispatcher centrale con coda e raccolta dei run resta da fare. Il segreto condiviso non è previsto.
 - [ ] Autorizzazione per identità del client: oggi basta che il certificato sia firmato dal CA. Un controllo sul soggetto o sul serial non è ancora implementato.
 - [ ] Gestore di licenze (FlexLM, RLM, Sentinel) e punto del checkout.
 - [ ] Shell dei comandi remoti su Windows: PowerShell o `cmd`.

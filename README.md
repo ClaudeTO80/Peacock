@@ -183,6 +183,19 @@ Il certificato del server deve avere `127.0.0.1` come SAN per essere accettato d
 (`-addext "subjectAltName=IP:127.0.0.1"` con `openssl req -x509`). Il certificato del client deve essere
 firmato dal CA passato con `--client-ca` e avere `extendedKeyUsage = clientAuth`.
 
+Il client del dispatcher è `peacock_dispatch`. Parla con un agente su mutual TLS e ha quattro comandi
+(`health`, `runs`, `start`, `cancel`). Il corpo della risposta va su stdout. Codici di uscita: `0` risposta
+2xx, `1` risposta dell'agente non 2xx, `2` riga di comando non valida, `3` agente non raggiungibile o
+handshake TLS rifiutato (certificato del client non firmato dal CA dell'agente, o certificato del server
+non fidato):
+
+```sh
+./build/peacock_dispatch --agent 127.0.0.1:8080 --ca cert.pem --cert client.pem --key client-key.pem health
+./build/peacock_dispatch --agent 127.0.0.1:8080 --ca cert.pem --cert client.pem --key client-key.pem \
+    start att-2 echo 1 --option 'greeting=ciao "mondo"' --input 'file.txt'
+./build/peacock_dispatch --agent 127.0.0.1:8080 --ca cert.pem --cert client.pem --key client-key.pem cancel att-2
+```
+
 ## Verifiche eseguite
 
 Verificato il 11 dicembre 2026 su GCC 13.3 (Ubuntu), sul ramo `feature/run-launch`. Le verifiche
