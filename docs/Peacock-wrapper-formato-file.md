@@ -9,13 +9,17 @@ Il lancio è avviato dall'agente con `TK4CPP::Process::start_detached`.
 File aggiuntivi, di sola diagnostica o di output, non letti dalla ricostruzione: `stdout.log` e
 `stderr.log` (output del job), `wrapper.log` (stderr del wrapper, scritto dall'agente).
 Un lancio fallito non scrive né `identity` né `exitcode`: l'agente lo chiude con lo stato
-`START_FAIL` nel file `state`, che la ricostruzione non sovrascrive (il tentativo non ha `identity`).
+`START_FAIL` nel file `state`. Un `START_FAIL` resta tale finché non compare `exitcode`. Se il wrapper
+scrive `identity` dopo il fallimento, la ricostruzione scrive `cancel_requested` e lascia lo stato
+`START_FAIL`: il job viene fermato e non è mai riportato `RUNNING`.
 
 Prima del lancio il tentativo è in coda: il file `attempt.json` (comando, argomenti, `workdir`, `ramMb`,
 `priority`, `submittedAtMs`) è scritto con scrittura atomica e poi lo stato diventa `QUEUED`. Il
 lancio passa a `ACCEPTED` e il wrapper scrive `identity`. Un `cancel` su `QUEUED` porta a `CANCELLED`
-senza creare alcun file del wrapper. Un tentativo `ACCEPTED` senza `attempt.json` è un'ammissione
-interrotta e diventa `START_FAIL` alla prima passata dello scheduler.
+senza creare alcun file del wrapper. Un tentativo `ACCEPTED` senza `identity` né `exitcode` è un lancio
+non confermato, cioè l'agente si è fermato prima che il wrapper scrivesse `identity`. Alla riconciliazione
+riceve `cancel_requested` e diventa `START_FAIL`, prima che lo stato venga scritto: così un wrapper che
+parte in ritardo trova il marcatore e termina il job.
 
 Riferimenti: `docs/Peacock-riepilogo-decisioni.md`, sezioni 2 (wrapper distaccato),
 6 (liveness, terminazione confermata) e 3 (stato e comunicazione).
@@ -38,7 +42,7 @@ stato `state` di `RunRegistry`.
 |---|---|---|
 | `state` | Dall'agente, alla creazione | Stato del tentativo (es. `ACCEPTED`). Già implementato. |
 | `identity` | Subito dopo l'avvio del processo, una volta sola | Identità del processo: pid e starttime (vedi sezione 3). |
-| `cancel_requested` | Quando arriva un `cancel` | Marcatore vuoto. Il wrapper lo controlla e termina il processo. |
+| `cancel_requested` | Quando arriva un `cancel`, quando un lancio scade, o alla riconciliazione di un lancio non confermato o di un `START_FAIL` con job vivo | Marcatore vuoto. Il wrapper lo controlla e termina il processo. |
 | `exitcode` | Quando il processo termina | Codice di uscita, scritto per ultimo. |
 
 ## 3. Formato di `identity`
