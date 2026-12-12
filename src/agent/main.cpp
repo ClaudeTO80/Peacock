@@ -7,7 +7,8 @@
  * /runs/{attemptId}/start`, which admits a run idempotently and launches its
  * job through the detached `peacock_wrapper` executable. A background monitor
  * keeps run states in line with the wrapper files while the agent runs. TLS is
- * mandatory: the agent refuses to start without a certificate and private key.
+ * mandatory: the agent refuses to start without a certificate, a private key and the CA that signs client
+ * certificates. A client without such a certificate is refused during the handshake (mutual TLS).
  * On SIGINT or SIGTERM the agent enters the `DRAINING` state: it keeps answering
  * `/health` with that state for a short grace window, so the dispatcher can see
  * the announced shutdown, then closes the listener. The event log is added in a
@@ -85,6 +86,7 @@ struct Options {
     int port = kDefaultPort;   ///< TCP port on 127.0.0.1.
     std::string certPath;      ///< PEM certificate; required.
     std::string keyPath;       ///< PEM private key; required.
+    std::string clientCaPath;  ///< PEM CA that signs the client certificates; required (mutual TLS).
     std::string runsDir = "peacock-runs";  ///< Root of the per-attempt run registry.
     std::string templatesDir = "peacock-templates";  ///< Root of the job templates.
     long orphanTimeoutSeconds = 60;        ///< Age after which a stateless start lock is ORPHANED_START.
@@ -127,7 +129,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
     bool portSeen = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--cert" || arg == "--key" || arg == "--runs-dir" || arg == "--templates-dir" ||
+        if (arg == "--cert" || arg == "--key" || arg == "--client-ca" || arg == "--runs-dir" || arg == "--templates-dir" ||
             arg == "--orphan-timeout" || arg == "--poll-ms" || arg == "--max-jobs" ||
             arg == "--aging-minutes" || arg == "--reserve-after-minutes") {
             if (i + 1 >= argc) {
@@ -138,6 +140,8 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.certPath = value;
             } else if (arg == "--key") {
                 out.keyPath = value;
+            } else if (arg == "--client-ca") {
+                out.clientCaPath = value;
             } else if (arg == "--runs-dir") {
                 out.runsDir = value;
             } else if (arg == "--templates-dir") {
@@ -175,7 +179,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
             return false;
         }
     }
-    return !out.certPath.empty() && !out.keyPath.empty();
+    return !out.certPath.empty() && !out.keyPath.empty() && !out.clientCaPath.empty();
 }
 
 /**
@@ -446,10 +450,10 @@ int main(int argc, char** argv) {
     Options options;
     if (!parseArgs(argc, argv, options)) {
         std::fprintf(stderr,
-                     "usage: %s [port] --cert CERT.pem --key KEY.pem [--runs-dir DIR] "
+                     "usage: %s [port] --cert CERT.pem --key KEY.pem --client-ca CA.pem [--runs-dir DIR] "
                      "[--templates-dir DIR] [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] "
                      "[--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M] "
-                     "(TLS is required; peacock_wrapper must sit next to the agent)\n",
+                     "(TLS and client certificates are required; peacock_wrapper must sit next to the agent)\n",
                      argv[0]);
         return 2;
     }
@@ -463,10 +467,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    httplib::SSLServer server(options.certPath.c_str(), options.keyPath.c_str());
+    // The client CA makes the handshake require a certificate issued by it (mutual TLS). A client
+    // without such a certificate is refused before any HTTP request is read.
+    httplib::SSLServer server(options.certPath.c_str(), options.keyPath.c_str(), options.clientCaPath.c_str());
     if (!server.is_valid()) {
-        std::fprintf(stderr, "cannot load certificate %s or key %s\n",
-                     options.certPath.c_str(), options.keyPath.c_str());
+        std::fprintf(stderr, "cannot load certificate %s, key %s or client CA %s\n",
+                     options.certPath.c_str(), options.keyPath.c_str(), options.clientCaPath.c_str());
         return 2;
     }
 

@@ -68,7 +68,8 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 
 ## Decisioni aperte
 
-- [ ] Autenticazione reciproca tra dispatcher e agente: certificato TLS o segreto condiviso.
+- [x] Autenticazione reciproca tra dispatcher e agente, primo passo con mTLS: l'agente richiede `--client-ca` e rifiuta nell'handshake i client senza certificato firmato dal CA. Test: `tests/agent_mtls.sh`. Verificato con una mutazione che rimuove il CA: il test fallisce. Il dispatcher non è ancora implementato, quindi il lato client del dispatcher resta da fare. Il segreto condiviso non è previsto.
+- [ ] Autorizzazione per identità del client: oggi basta che il certificato sia firmato dal CA. Un controllo sul soggetto o sul serial non è ancora implementato.
 - [ ] Gestore di licenze (FlexLM, RLM, Sentinel) e punto del checkout.
 - [ ] Shell dei comandi remoti su Windows: PowerShell o `cmd`.
 - [ ] Rapporto con JobRunner: sostituto, livello superiore o progetto separato.

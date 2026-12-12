@@ -163,23 +163,25 @@ Opzioni:
 | `PEACOCK_BUILD_TESTS` | `ON` | Compila i test unitari e lo smoke test del wrapper. |
 | `PEACOCK_BUILD_AGENT` | `ON` | Compila `peacock_agent` e `peacock_wrapper`. |
 
-Esecuzione dell'agente (TLS obbligatorio, certificato e chiave PEM; `peacock_wrapper` deve essere
-nella stessa cartella dell'agente):
+Esecuzione dell'agente (TLS obbligatorio con autenticazione reciproca: certificato e chiave PEM del
+server, più il CA che firma i certificati dei client; `peacock_wrapper` deve essere nella stessa cartella
+dell'agente). Un client senza certificato firmato da quel CA viene rifiutato nell'handshake:
 
 ```sh
-./build/peacock_agent 8080 --cert cert.pem --key key.pem \
+./build/peacock_agent 8080 --cert cert.pem --key key.pem --client-ca client-ca.pem \
     [--runs-dir peacock-runs] [--templates-dir peacock-templates] \
     [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] \
     [--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M]
-curl --cacert cert.pem https://127.0.0.1:8080/health
-curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/start \
+curl --cacert cert.pem --cert client.pem --key client-key.pem https://127.0.0.1:8080/health
+curl --cacert cert.pem --cert client.pem --key client-key.pem -X POST https://127.0.0.1:8080/runs/att-1/start \
      -H 'Content-Type: application/json' \
      -d '{"template":{"name":"echo","version":"1","options":{"greeting":"ciao"}}}'   # 202, poi 200
-curl --cacert cert.pem -X POST https://127.0.0.1:8080/runs/att-1/cancel              # 202 se in corso
+curl --cacert cert.pem --cert client.pem --key client-key.pem -X POST https://127.0.0.1:8080/runs/att-1/cancel  # 202 se in corso
 ```
 
-Il certificato deve avere `127.0.0.1` come SAN per essere accettato da curl su quell'indirizzo
-(`-addext "subjectAltName=IP:127.0.0.1"` con `openssl req -x509`).
+Il certificato del server deve avere `127.0.0.1` come SAN per essere accettato da curl su quell'indirizzo
+(`-addext "subjectAltName=IP:127.0.0.1"` con `openssl req -x509`). Il certificato del client deve essere
+firmato dal CA passato con `--client-ca` e avere `extendedKeyUsage = clientAuth`.
 
 ## Verifiche eseguite
 

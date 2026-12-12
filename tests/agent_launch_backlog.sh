@@ -55,16 +55,24 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/key.pem" -out "$TMP/cert
     exit 1
 }
 
+# Client certificate for mutual TLS. It is self-signed and passed to the agent as its client CA.
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/client-key.pem" -out "$TMP/client.pem" -days 1 \
+    -subj "/CN=peacock-test-client" >/dev/null 2>&1 || {
+    echo "agent_launch_backlog.sh: cannot create client certificate" >&2
+    exit 1
+}
+TLS_ARGS="--cacert $TMP/cert.pem --cert $TMP/client.pem --key $TMP/client-key.pem"
+
 PORT=$((20000 + $$ % 20000))
 base="https://127.0.0.1:$PORT"
-"$TMP/bin/peacock_agent" "$PORT" --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
+"$TMP/bin/peacock_agent" "$PORT" --cert "$TMP/cert.pem" --key "$TMP/key.pem" --client-ca "$TMP/client.pem" \
     --runs-dir "$TMP/runs" --templates-dir "$TMP/templates" --poll-ms 200 --max-jobs 1 \
     >"$TMP/agent.log" 2>&1 &
 AGENT_PID=$!
 
 ready=0
 for _ in $(seq 1 50); do
-    if curl -s --cacert "$TMP/cert.pem" "$base/health" >/dev/null 2>&1; then
+    if curl -s $TLS_ARGS "$base/health" >/dev/null 2>&1; then
         ready=1
         break
     fi
@@ -84,9 +92,9 @@ state_of() {
 submit_time=$(date +%s.%N)
 
 # Admission only: the launch runs later in the monitor, so the response is 202 for both.
-curl -s -o /dev/null --cacert "$TMP/cert.pem" -X POST "$base/runs/bad-1/start" \
+curl -s -o /dev/null $TLS_ARGS -X POST "$base/runs/bad-1/start" \
     -H 'Content-Type: application/json' -d '{"template":{"name":"missing","version":"1"}}'
-curl -s -o /dev/null --cacert "$TMP/cert.pem" -X POST "$base/runs/good-2/start" \
+curl -s -o /dev/null $TLS_ARGS -X POST "$base/runs/good-2/start" \
     -H 'Content-Type: application/json' -d '{"template":{"name":"sleep","version":"1"}}'
 
 # 1. The failing attempt must end START_FAIL. The launch timeout is 5 s, so allow 15 s.
