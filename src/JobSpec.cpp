@@ -142,7 +142,9 @@ std::expected<Values, JobSpecError> stringMap(const JsonObject& object, std::str
 }
 
 /**
- * @brief Replaces each `{key}` in @p text with its value.
+ * @brief Replaces each `{key}` in @p text with its value; `{{` and `}}` stand for a literal `{` and `}`.
+ * @details The doubled form is checked before the placeholder form, as in printf-style format strings.
+ *          Values are appended as they are and are never scanned again, so a value may contain braces.
  * @return The substituted text, or a rejection for an unmatched brace or an undeclared key.
  */
 std::expected<std::string, JobSpecError> substitute(std::string_view text, const Values& values) {
@@ -150,8 +152,19 @@ std::expected<std::string, JobSpecError> substitute(std::string_view text, const
     std::size_t i = 0;
     while (i < text.size()) {
         const char c = text[i];
+        const bool doubled = i + 1 < text.size() && text[i + 1] == c;
+        if (c == '}' && doubled) {
+            out.push_back('}');
+            i += 2;
+            continue;
+        }
         if (c == '}') {
             return std::unexpected(reject("unmatched '}' in template"));
+        }
+        if (c == '{' && doubled) {
+            out.push_back('{');
+            i += 2;
+            continue;
         }
         if (c != '{') {
             out.push_back(c);

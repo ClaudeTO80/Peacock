@@ -33,7 +33,7 @@ int g_checks = 0;
 std::filesystem::path makeTemplates() {
     const auto root = std::filesystem::temp_directory_path() / "peacock_job_spec_test";
     std::filesystem::remove_all(root);
-    for (const char* dir : {"sim", "prog", "wd", "fixed", "ram"}) {
+    for (const char* dir : {"sim", "prog", "wd", "fixed", "ram", "esc"}) {
         std::filesystem::create_directories(root / dir);
     }
     std::ofstream(root / "sim" / "1.json")
@@ -46,6 +46,12 @@ std::filesystem::path makeTemplates() {
     std::ofstream(root / "wd" / "1.json")
         << R"({"command":"/bin/true","args":[],"workdir":"/tmp/{dir}","options":{"dir":"x"},"ramMb":512})";
     std::ofstream(root / "fixed" / "1.json") << R"({"command":"/bin/true","args":["--fixed"],"ramMb":512})";
+    // esc/1: doubled braces are literal, a single placeholder still works next to them.
+    // esc/2: a lone '}' is rejected. esc/3: "{{mesh}" reads as a literal "{" then a lone '}', so it is rejected.
+    std::ofstream(root / "esc" / "1.json")
+        << R"({"command":"/bin/true","args":["a{{b}}c","{{{mesh}}}"],"options":{"mesh":"x"},"ramMb":512})";
+    std::ofstream(root / "esc" / "2.json") << R"({"command":"/bin/true","args":["a}"],"ramMb":512})";
+    std::ofstream(root / "esc" / "3.json") << R"({"command":"/bin/true","args":["{{mesh}"],"ramMb":512})";
     // ram/1: no ramMb; ram/2: ramMb zero; ram/3: priority is text; ram/4: ramMb and priority given.
     std::ofstream(root / "ram" / "1.json") << R"({"command":"/bin/true","args":[]})";
     std::ofstream(root / "ram" / "2.json") << R"({"command":"/bin/true","args":[],"ramMb":0})";
@@ -108,6 +114,17 @@ int main() {
     CHECK(!accepted(R"({"template":{"name":"sim","version":"1","extra":1}})", templates));
     // A request cannot set the working directory, whatever the template allows.
     CHECK(!accepted(R"({"template":{"name":"sim","version":"1","workdir":"/etc"}})", templates));
+
+    // Doubled braces: "{{" and "}}" are literal, and "{{{mesh}}}" is "{" + value + "}".
+    {
+        const auto spec = peacock::parseJobRequest(R"({"template":{"name":"esc","version":"1"}})", templates);
+        CHECK(spec.has_value());
+        if (spec) {
+            CHECK((spec->args == std::vector<std::string>{"a{b}c", "{x}"}));
+        }
+    }
+    CHECK(!accepted(R"({"template":{"name":"esc","version":"2"}})", templates));   // lone '}'
+    CHECK(!accepted(R"({"template":{"name":"esc","version":"3"}})", templates));   // "{{mesh}": lone '}'
 
     // Template file errors.
     CHECK(!accepted(R"({"template":{"name":"sim","version":"2"}})", templates));   // unknown member

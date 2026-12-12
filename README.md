@@ -64,7 +64,8 @@ Regole, pensate per impedire di sottomettere comandi non previsti:
 - `inputArgs` è accettato solo se il template ha `allowInputArgs: true`; ogni elemento non può
   iniziare con `-`. Gli elementi vanno in coda agli argomenti senza sostituzioni.
 - Gli argomenti sono passati al programma come argv, mai attraverso una shell.
-- Non esiste un modo per scrivere un `{` o `}` letterale in un template.
+- In un template `{chiave}` è un segnaposto; `{{` e `}}` valgono una `{` e una `}` letterali; una `}` isolata
+  fa rifiutare il template. Il valore inserito non viene riletto, quindi può contenere graffe.
 
 Il `workdir` assente nel template significa la cartella del tentativo. Una richiesta con membri
 sconosciuti, un template inesistente o una regola violata danno `400`, senza lasciare alcun lock.

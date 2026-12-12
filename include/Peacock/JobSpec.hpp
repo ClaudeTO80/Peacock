@@ -44,8 +44,8 @@ struct JobSpecError {
  *          `command` or `workdir`, so a request cannot choose the program or the directory.
  *          Option values, and each `inputArgs` element, may not start with `-` and may not contain NUL.
  *          `inputArgs` is accepted only when the template sets `allowInputArgs`; the elements are appended to the
- *          expanded arguments without substitution. A `{` or `}` in a template is always a placeholder delimiter;
- *          there is no escape for a literal brace.
+ *          expanded arguments without substitution. In a template, `{key}` is a placeholder; `{{` and `}}` are
+ *          literal `{` and `}`; a lone `}` is an error.
  *
  *          Names of templates and versions use letters, digits, `.`, `_` and `-`, at most 64 characters, and
  *          may not start with `.`. Unknown members are rejected at both levels.
