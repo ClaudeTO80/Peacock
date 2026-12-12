@@ -29,7 +29,7 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Aggiornamento in tempo reale: un thread monitor riconcilia ogni `--poll-ms` (default 1000 ms, da calibrare). Misurato con poll 200 ms: RUNNING in 149–219 ms, TERMINATED in 140 ms, NOT_CONFIRMED in 225 ms (una prova per transizione, non statistica). Thread sanitizer: 0 segnalazioni.
 - [ ] Invio al centrale dei cambi di stato (oggi lo stato resta solo sul nodo agente).
 - [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
-- [ ] Test del cancel prima di `identity`: il job viene avviato e subito terminato, senza test che lo verifichi.
+- [x] Test del cancel prima di `identity`: `tests/agent_cancel_early.sh` (202, `TERMINATED` / `KILLED_BY_REQUEST`, nessun processo residuo).
 - [ ] Wrapper in ritardo dopo un riavvio dell'agente con un tentativo `ACCEPTED` senza `identity`: capire se il marcatore `cancel_requested` basta o serve una verifica di `START_FAIL` alla riconciliazione.
 
 ## Fatto dopo 0.1.0 (ramo `fix/agent-launch-durability`)

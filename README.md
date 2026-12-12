@@ -86,8 +86,8 @@ Limiti noti:
 - Un job che non parte entro 5 s viene chiuso come `START_FAIL`. Se il wrapper arriva dopo quel
   limite, l'agente scrive `cancel_requested` e il job viene terminato (`TERMINATED`, `KILLED_BY_REQUEST`):
   lo copre `tests/agent_late_start.sh`. Il tempo di conferma di 5 s resta da calibrare.
-- Il cancel su un job appena ammesso, prima che il wrapper registri `identity`, è accettato; il
-  job viene avviato e subito terminato. Questo caso non è coperto da test automatici.
+- Il cancel su un job appena ammesso, prima che il wrapper registri `identity`, è accettato (`202`); il
+  job viene avviato e subito terminato. Lo copre `tests/agent_cancel_early.sh`.
 - I lanci sono sequenziali nel thread monitor: con molti job che non partono, ciascuno può ritardare
   il successivo fino a 5 s. Il lock della coda non viene più tenuto durante i lanci, quindi `/cancel`
   e `/start` restano rapidi (`tests/agent_responsive.sh`).
@@ -184,7 +184,7 @@ del 12 dicembre 2026, sul ramo `fix/agent-launch-durability` (commit `2a3ffed`),
 | GCC 13.3, Debug, `-Werror`, Ninja | build OK; `ctest` 5/5 passati; `event_log`: 37 controlli; `run_registry`: 46; `attempt_recovery`: 63; `job_spec`: 31; tutti 0 falliti; `wrapper_smoke`: 4 gruppi di controlli sul wrapper |
 | GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 5/5 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
 | GCC 13.3, ThreadSanitizer | non rieseguito su questo ramo; l'ultima esecuzione risale al ramo precedente |
-| Stato corrente, 12 dicembre 2026, `fix/agent-launch-durability` (`2a3ffed`) | GCC 13.3, Debug, `-Werror`: `ctest` 9/9 passati, con `agent_late_start`, `agent_responsive` e `agent_e2e`; GCC 13.3 con ASan + UBSan: `ctest` 9/9 passati, nessun report. `agent_e2e` è stato verificato anche su una copia senza il limite di slot: 7 controlli falliscono, come atteso. Il conteggio dei controlli delle suite unitarie non è rieseguito in questa riga |
+| Stato corrente, 12 dicembre 2026, `fix/agent-launch-durability` (`2a3ffed`) | GCC 13.3, Debug, `-Werror`: `ctest` 10/10 passati, con `agent_late_start`, `agent_responsive`, `agent_e2e` e `agent_cancel_early`; GCC 13.3 con ASan + UBSan: `ctest` 10/10 passati, nessun report. `agent_e2e` è stato verificato anche su una copia senza il limite di slot: 7 controlli falliscono, come atteso. Il conteggio dei controlli delle suite unitarie non è rieseguito in questa riga |
 | Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL`; retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 | Coda, unit (`queue`) | selezione per punteggio, FIFO a parità, slot, backfill, prenotazione, invecchiamento, contabilità della memoria, parsing di `/proc/meminfo`, round-trip di `attempt.json` |
 | Agente end-to-end con coda, HTTPS, `--max-jobs 1` | un job in esecuzione e uno in coda: il secondo parte solo dopo il primo; `cancel` su `QUEUED` → `CANCELLED`, mai lanciato (nessun `identity`); `ramMb` oltre la capacità → `400`; riavvio con un job in coda: resta `QUEUED` e parte dopo l'annullamento di quello in esecuzione. Automatizzato in `tests/agent_e2e.sh` |

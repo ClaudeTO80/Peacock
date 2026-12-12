@@ -1,0 +1,122 @@
+#!/bin/sh
+# @file agent_cancel_early.sh
+# @brief Test: a cancel that arrives after admission and before the wrapper writes `identity`.
+# @details Usage: agent_cancel_early.sh PATH_TO_PEACOCK_AGENT PATH_TO_PEACOCK_WRAPPER
+#          A stub wrapper waits 1 s before running the real one, so the cancel reaches the attempt while it
+#          is ACCEPTED and has no identity yet. The test checks that the cancel is accepted (202), that the
+#          attempt ends TERMINATED with KILLED_BY_REQUEST, and that no job process is left alive.
+#          Requires curl and openssl. Exits 0 when every check passes, 1 when a check fails, 77 to skip.
+
+set -u
+
+AGENT="$1"
+WRAPPER="$2"
+
+for tool in curl openssl; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "agent_cancel_early: skipped, $tool not found" >&2
+        exit 77
+    fi
+done
+
+TMP=$(mktemp -d) || exit 1
+AGENT_PID=""
+cleanup() {
+    if [ -n "$AGENT_PID" ]; then
+        kill -TERM "$AGENT_PID" 2>/dev/null
+        wait "$AGENT_PID" 2>/dev/null
+    fi
+    for identity in "$TMP"/runs/*/identity; do
+        [ -f "$identity" ] || continue
+        kill -KILL "$(awk '{print $2}' "$identity")" 2>/dev/null
+    done
+    if [ "${KEEP:-0}" != 1 ]; then
+        rm -rf "$TMP"
+    fi
+}
+trap cleanup EXIT
+
+failures=0
+fail() {
+    echo "FAIL: $1" >&2
+    failures=$((failures + 1))
+}
+
+mkdir -p "$TMP/bin" "$TMP/templates/sleep" "$TMP/runs"
+cp "$AGENT" "$TMP/bin/peacock_agent"
+cp "$WRAPPER" "$TMP/bin/peacock_wrapper.real"
+cat > "$TMP/bin/peacock_wrapper" <<'EOF'
+#!/bin/sh
+sleep 1
+exec "$(dirname "$0")/peacock_wrapper.real" "$@"
+EOF
+chmod +x "$TMP/bin/peacock_wrapper"
+echo '{"command":"/bin/sleep","args":["60"],"ramMb":100}' > "$TMP/templates/sleep/1.json"
+
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -days 1 \
+    -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1 || {
+    echo "agent_cancel_early: cannot create test certificate" >&2
+    exit 1
+}
+
+PORT=$((20000 + $$ % 20000))
+base="https://127.0.0.1:$PORT"
+"$TMP/bin/peacock_agent" "$PORT" --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
+    --runs-dir "$TMP/runs" --templates-dir "$TMP/templates" --poll-ms 200 \
+    >"$TMP/agent.log" 2>&1 &
+AGENT_PID=$!
+
+ready=0
+for _ in $(seq 1 50); do
+    if curl -s --cacert "$TMP/cert.pem" "$base/health" >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$ready" -ne 1 ]; then
+    fail "agent did not start; see $TMP/agent.log"
+    KEEP=1
+    exit 1
+fi
+
+curl -s -o /dev/null --cacert "$TMP/cert.pem" -X POST "$base/runs/early-1/start" \
+    -H 'Content-Type: application/json' -d '{"template":{"name":"sleep","version":"1"}}'
+
+# Wait until the attempt is ACCEPTED, then cancel before the wrapper's identity exists.
+for _ in $(seq 1 50); do
+    [ "$(cat "$TMP/runs/early-1/state" 2>/dev/null)" = "ACCEPTED" ] && break
+    sleep 0.05
+done
+if [ -e "$TMP/runs/early-1/identity" ]; then
+    fail "identity already exists when the cancel is sent; the window was missed"
+fi
+
+code=$(curl -s -o "$TMP/cancel.body" -w '%{http_code}' --cacert "$TMP/cert.pem" \
+    -X POST "$base/runs/early-1/cancel")
+[ "$code" = "202" ] || fail "cancel before identity returned $code, expected 202: $(cat "$TMP/cancel.body")"
+
+final=""
+for _ in $(seq 1 150); do
+    final=$(cat "$TMP/runs/early-1/state" 2>/dev/null)
+    [ "$final" = "TERMINATED" ] && break
+    sleep 0.1
+done
+[ "$final" = "TERMINATED" ] || fail "attempt ended as '$final', expected TERMINATED"
+
+exitcode=$(cat "$TMP/runs/early-1/exitcode" 2>/dev/null)
+[ "$exitcode" = "v1 -15 KILLED_BY_REQUEST" ] || fail "exitcode is '$exitcode', expected 'v1 -15 KILLED_BY_REQUEST'"
+
+job_pid=$(awk '{print $2}' "$TMP/runs/early-1/identity" 2>/dev/null)
+if [ -n "$job_pid" ] && kill -0 "$job_pid" 2>/dev/null; then
+    fail "job process $job_pid is still running after the cancel"
+    kill -KILL "$job_pid" 2>/dev/null
+fi
+
+if [ "$failures" -ne 0 ]; then
+    echo "agent_cancel_early: $failures check(s) failed; agent log in $TMP/agent.log" >&2
+    KEEP=1
+    exit 1
+fi
+echo "agent_cancel_early: all checks passed"
+exit 0
