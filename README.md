@@ -7,8 +7,10 @@ Dispatcher centrale per l'esecuzione di run su più macchine di lavoro, scritto 
 ## Stato attuale
 
 Il progetto è nella fase di prototipo. Sul singolo nodo sono implementati l'agente, la
-persistenza dello stato dei run e il lancio dei job tramite un wrapper distaccato; il
-dispatcher centrale non è ancora implementato.
+persistenza dello stato dei run e il lancio dei job tramite un wrapper distaccato. Il centrale
+(`peacock_central`) è per ora un ricevitore: registra gli agenti con la loro chiave pubblica,
+riceve gli eventi autenticati con un token e mantiene le revoche in un database. La coda dei run
+e la macchina a stati del dispatcher non sono ancora implementate.
 
 Componenti presenti:
 
@@ -28,6 +30,17 @@ Componenti presenti:
   fermato prima che il wrapper scrivesse `identity`): riceve il marcatore `cancel_requested` e diventa
   `START_FAIL`. Un `START_FAIL` resta tale fino all'`exitcode`: se il suo job compare, viene fermato e non
   è mai riportato `RUNNING`. Test: `tests/agent_late_wrapper_restart.sh` e il caso `testFailedStartIsNeverReportedRunning`.
+- `peacock_central` — ricevitore degli eventi, su `127.0.0.1`, con mutual TLS. Gestisce:
+  - `POST /enroll` — un agente registra la sua chiave pubblica con una prova di possesso (token firmato
+    con la chiave privata): `201` registrata, `200` già registrata con la stessa chiave, `403` non ancora
+    consentito dall'operatore, `409` chiave diversa o agente revocato, `400` prova o chiave non valida;
+  - `POST /allow` e `POST /revoke` — solo l'operatore, con `Authorization: Bearer` e il token letto da
+    `--admin-token-file`. Gli agenti non ricevono questo token;
+  - `POST /events` — eventi dell'agente, con `Authorization: Bearer <token>` (`401` se manca o non è valido);
+  - `GET /health`.
+  La revoca è `kid` (default: si rimuove la chiave dell'agente, quindi tutti i suoi token smettono di valere)
+  oppure `jti` (si rifiuta un singolo token per identificatore fino alla scadenza). La modalità è salvata nel
+  database `--db` (SQLite): un database creato in una modalità viene rifiutato nell'altra.
 - `peacock_agent` — agente HTTPS che ascolta solo su `127.0.0.1`:
   - `GET /health` → `UP`, oppure `DRAINING` per 2 s dopo SIGINT/SIGTERM;
   - `POST /runs/{attemptId}/start` → valida il body, ammette il tentativo in modo idempotente
@@ -122,7 +135,10 @@ sotto il lock della coda; i lanci dei wrapper avvengono dopo averlo rilasciato:
 I valori di default sono ragionevoli ma non misurati: vanno calibrati su carico reale.
 `ramMb` è una stima dichiarata dal template; l'agente non la verifica a runtime.
 
-- Non c'è ancora autenticazione (JWT) né invio degli eventi al dispatcher.
+- Gli eventi dell'agente vanno al centrale (`--central`), con chiave dell'agente generata al primo avvio
+  in `--identity-dir` e registrata con l'enrollment; il server HTTP dell'agente parte prima dell'enrollment,
+  quindi `/health` risponde anche mentre l'agente aspetta che l'operatore lo consenta.
+- Coda, stati dei run e lancio dal centrale non sono ancora implementati.
 - Il design completo è in `docs/Peacock-riepilogo-decisioni.md`; le voci aperte sono in `TODO.md`.
 
 ## Dipendenze
@@ -134,10 +150,12 @@ I valori di default sono ragionevoli ma non misurati: vanno calibrati su carico 
 - [cpp-httplib](https://github.com/yhirose/cpp-httplib) v0.70.0, submodule in
   `3rdParty/cpp-httplib`, usato dall'agente.
 - [TK4CPP](https://github.com/ClaudeTO80/tk4cpp), submodule in `3rdParty/tk4cpp`, fissato al
-  commit `2147923` (su `main` di TK4CPP). Da questo repository si usano i moduli **Process**
-  (lancio dei job e del wrapper, identità dei processi) e **JSON** (parsing della richiesta, backend
-  picojson). Il backend picojson è nel sottomodule annidato: va inizializzato con
-  `git -C 3rdParty/tk4cpp submodule update --init 3rdParty/picojson`. Non modificare il submodule.
+  commit `b0393e2` (su `main` di TK4CPP). Da questo repository si usano i moduli **Process**
+  (lancio dei job e del wrapper, identità dei processi), **JSON** (parsing, backend picojson),
+  **JWT** (token EdDSA, verificatore, revoca), **Crypto** (chiavi Ed25519) e **DB** (registro di fiducia
+  del centrale, SQLite tramite SOCI). Per il build servono questi sottomoduli annidati in TK4CPP:
+  `git -C 3rdParty/tk4cpp submodule update --init 3rdParty/picojson 3rdParty/nlohmann-json 3rdParty/soci`,
+  e `libsqlite3` di sistema. Non modificare il submodule.
 
 ## Clone
 
@@ -145,7 +163,7 @@ I valori di default sono ragionevoli ma non misurati: vanno calibrati su carico 
 git clone --recurse-submodules https://github.com/ClaudeTO80/Peacock
 # oppure, se il clone è già avvenuto senza submodule:
 git submodule update --init --recursive
-git -C 3rdParty/tk4cpp submodule update --init 3rdParty/picojson
+git -C 3rdParty/tk4cpp submodule update --init 3rdParty/picojson 3rdParty/nlohmann-json 3rdParty/soci
 ```
 
 ## Build e test
@@ -162,6 +180,8 @@ Opzioni:
 |---|---|---|
 | `PEACOCK_BUILD_TESTS` | `ON` | Compila i test unitari e lo smoke test del wrapper. |
 | `PEACOCK_BUILD_AGENT` | `ON` | Compila `peacock_agent` e `peacock_wrapper`. |
+| `PEACOCK_BUILD_CENTRAL` | `ON` | Compila `peacock_central` (ricevitore con registro di fiducia). |
+| `PEACOCK_BUILD_DISPATCH` | `ON` | Compila `peacock_dispatch`, il client. |
 
 Esecuzione dell'agente (TLS obbligatorio con autenticazione reciproca: certificato e chiave PEM del
 server, più il CA che firma i certificati dei client; `peacock_wrapper` deve essere nella stessa cartella
@@ -177,6 +197,25 @@ curl --cacert cert.pem --cert client.pem --key client-key.pem -X POST https://12
      -H 'Content-Type: application/json' \
      -d '{"template":{"name":"echo","version":"1","options":{"greeting":"ciao"}}}'   # 202, poi 200
 curl --cacert cert.pem --cert client.pem --key client-key.pem -X POST https://127.0.0.1:8080/runs/att-1/cancel  # 202 se in corso
+```
+
+Ricevitore degli eventi (porta predefinita 9443). Il token dell'operatore è un file di una riga:
+
+```sh
+./build/peacock_central 9443 --cert central.pem --key central-key.pem --client-ca client-ca.pem \
+    --admin-token-file admin.token --db trust.db [--revocation kid|jti] [--journal-dir peacock-journal]
+# l'operatore consente un agente (409/403 finché non lo fa):
+curl --cacert central.pem --cert operator.pem --key operator-key.pem -X POST https://127.0.0.1:9443/allow \
+     -H "Authorization: Bearer $(cat admin.token)" -H 'Content-Type: application/json' -d '{"agentId":"node-a"}'
+```
+
+Agente che riceve dal centrale (i certificati `--central-*` sono quelli del client verso il centrale):
+
+```sh
+./build/peacock_agent 8080 --cert cert.pem --key key.pem --client-ca client-ca.pem \
+    --agent-id node-a --central 127.0.0.1:9443 --central-ca central.pem \
+    --central-cert agent.pem --central-key agent-key.pem [--identity-dir peacock-identity] \
+    [--events-file peacock-events.log]
 ```
 
 Il certificato del server deve avere `127.0.0.1` come SAN per essere accettato da curl su quell'indirizzo
@@ -208,6 +247,7 @@ del 12 dicembre 2026, sul ramo `fix/agent-launch-durability` (commit `2a3ffed`),
 | GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 5/5 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
 | GCC 13.3, ThreadSanitizer | non rieseguito su questo ramo; l'ultima esecuzione risale al ramo precedente |
 | Stato corrente, 12 dicembre 2026, `fix/agent-launch-durability` (`2a3ffed`) | GCC 13.3, Debug, `-Werror`: `ctest` 12/12 passati, con `agent_late_start`, `agent_responsive`, `agent_e2e`, `agent_cancel_early`, `agent_launch_backlog` e `agent_late_wrapper_restart`; `attempt_recovery`: 71 controlli, 0 falliti; GCC 13.3 con ASan + UBSan: `ctest` 12/12 passati, nessun report. `agent_e2e` è stato verificato anche su una copia senza il limite di slot: 7 controlli falliscono, come atteso. Il conteggio dei controlli delle suite unitarie non è rieseguito in questa riga |
+| Stato corrente, 13 dicembre 2026, `main` (`e1f19c3`), TK4CPP `b0393e2`, GCC 13.3, Debug, Ninja | build OK; `ctest` 17/17 passati, compresi `agent_events` (agente reale, enrollment e token su `/events`, consegna con risposte perse e riavvii), `agent_trust` (enrollment, token falsi → `401`, revoca `kid` e `jti` che sopravvive ai riavvii, DB con modalità diversa rifiutato) e `dispatch_mtls`. Non rieseguiti ASan e ThreadSanitizer su questo ramo |
 | Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL` (versione precedente alla coda: con la coda la risposta è `202` e il fallimento compare come `START_FAIL`, vedi `tests/agent_launch_backlog.sh`); retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 | Coda, unit (`queue`) | selezione per punteggio, FIFO a parità, slot, backfill, prenotazione, invecchiamento, contabilità della memoria, parsing di `/proc/meminfo`, round-trip di `attempt.json` |
 | Clang 19, libstdc++, Debug, `-Werror` (verificato il 12 dicembre 2026) | build OK; `ctest` 12/12 passati; ASan + UBSan: `ctest` 12/12, nessun report; ThreadSanitizer: `ctest` 12/12, nessun report |
@@ -230,11 +270,17 @@ include/Peacock/AttemptSpec.hpp     `attempt.json`: il job ammesso, scritto prim
 include/Peacock/Scheduler.hpp       scelta dei job in coda (punteggio, slot, memoria, prenotazione)
 include/Peacock/SystemMemory.hpp    MemTotal e MemAvailable da /proc/meminfo
 include/Peacock/RunRegistry.hpp     registro dei tentativi, ammissione idempotente
+include/Peacock/Identity.hpp        chiave dell'agente e prova di possesso per l'enrollment
+include/Peacock/Trust.hpp           registro di fiducia del centrale (agenti, chiavi, revoche)
 src/agent/main.cpp                  agente HTTPS
+src/agent/Identity.cpp              creazione della chiave e enrollment con il centrale
+src/central/main.cpp                ricevitore degli eventi (mutual TLS, /enroll, /allow, /revoke, /events)
+src/central/Trust.cpp               registro di fiducia su TK4CPP::DB e verificatore JWT
 src/wrapper/main.cpp                wrapper distaccato che possiede il job
-tests/                              test unitari (harness minimale), smoke test del wrapper e test di agente:
+tests/                              test unitari (harness minimale), smoke test del wrapper e test di integrazione:
                                     agent_late_start, agent_responsive, agent_e2e, agent_cancel_early,
-                                    agent_launch_backlog, agent_late_wrapper_restart (script .sh)
+                                    agent_launch_backlog, agent_late_wrapper_restart, agent_events,
+                                    agent_mtls, agent_trust, dispatch_mtls (script .sh)
 docs/                               documenti di design e formato dei file
 3rdParty/cpp-httplib                submodule, tag v0.70.0
 3rdParty/tk4cpp                     submodule TK4CPP (non modificare)
