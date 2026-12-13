@@ -595,7 +595,23 @@ int main(int argc, char** argv) {
     std::mutex eventsMutex;
     std::optional<peacock::EventLog> eventLog;
     const bool deliverEvents = !options.centralAddress.empty();
+    std::string streamId;
     if (deliverEvents) {
+        // The stream identifies this log to the dispatcher. A log that is missing starts a new stream, so the
+        // dispatcher never mixes its sequence numbers with an older log's (see EventSender).
+        const std::filesystem::path streamFile = options.eventsFile + ".stream";
+        std::error_code ec;
+        const bool logPresent = std::filesystem::exists(options.eventsFile, ec);
+        if (!logPresent || !std::filesystem::exists(streamFile, ec)) {
+            streamId = peacock::newIdentifier();
+            if (auto saved = peacock::writeFileAtomic(streamFile, streamId); !saved) {
+                std::fprintf(stderr, "cannot record event stream %s: %s\n", streamFile.c_str(), saved.error().c_str());
+                return 1;
+            }
+        } else {
+            std::ifstream in(streamFile, std::ios::binary);
+            streamId.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
         auto opened = peacock::EventLog::open(options.eventsFile);
         if (!opened) {
             std::fprintf(stderr, "cannot open event log %s: %s\n", options.eventsFile.c_str(),
@@ -792,6 +808,7 @@ int main(int argc, char** argv) {
         settings.endpoint.certPath = options.centralCertPath;
         settings.endpoint.keyPath = options.centralKeyPath;
         settings.agentId = options.agentId;
+        settings.streamId = streamId;
         settings.epochFile = options.eventsFile + ".epoch";
         // Taken from the state files under the queue lock, so no transition is half applied; the base is the
         // last event logged, and every state change happens under that same lock.

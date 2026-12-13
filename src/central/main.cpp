@@ -10,7 +10,8 @@
  * that skips a sequence number stops the batch. A snapshot replaces the journal with one that starts after B
  * and keeps the states in `<agentId>.snapshot`; the agent sends one when the receiver has lost its database.
  *
- * Every answer has the form `{"ackedSeq": W, "gap": G, "epoch": E}`. W is the highest sequence number stored
+ * Every answer has the form `{"ackedSeq": W, "gap": G, "epoch": E, "stream": S}`. S is the stream the
+ * journal belongs to: when it differs from the request's, the batch was refused and the agent sends a snapshot. W is the highest sequence number stored
  * for the agent, so the agent knows what it may drop from its log. E identifies this receiver's database: it
  * is created when the journal directory is first used, kept in `epoch`, and changes when the database is lost.
  *
@@ -43,7 +44,6 @@
 #include <iterator>
 #include <map>
 #include <mutex>
-#include <random>
 #include <string>
 #include <thread>
 #include <utility>
@@ -134,6 +134,7 @@ struct Item {
  */
 struct Request {
     std::string agentId;                 ///< Agent that sent the request.
+    std::string stream;                  ///< Identifier of the agent's event stream.
     bool snapshot = false;               ///< true for a snapshot, false for a batch.
     std::vector<Item> items;             ///< Events of a batch.
     std::uint64_t baseSeq = 0;           ///< Snapshot: last sequence number the snapshot covers.
@@ -247,10 +248,21 @@ std::expected<Request, std::string> parseRequest(const std::string& body) {
     if (!agentId || !peacock::isValidAgentId(*agentId)) {
         return std::unexpected("agentId must be 1 to 64 characters from [A-Za-z0-9_-]");
     }
-    if (member(object->get(), "snapshot") != nullptr) {
-        return parseSnapshot(object->get(), *agentId);
+    const TK4CPP::JSON::Value* streamValue = member(object->get(), "stream");
+    if (streamValue == nullptr) {
+        return std::unexpected("stream is missing");
     }
-    return parseEvents(object->get(), *agentId);
+    const auto stream = streamValue->asString();
+    if (!stream || !peacock::isValidAgentId(*stream)) {
+        return std::unexpected("stream must be an identifier of 1 to 64 characters");
+    }
+    auto request = member(object->get(), "snapshot") != nullptr
+                       ? parseSnapshot(object->get(), *agentId)
+                       : parseEvents(object->get(), *agentId);
+    if (request) {
+        request->stream = *stream;
+    }
+    return request;
 }
 
 /**
@@ -259,6 +271,7 @@ std::expected<Request, std::string> parseRequest(const std::string& body) {
 struct Stored {
     std::uint64_t watermark = 0;  ///< Highest sequence number stored for the agent.
     bool gap = false;             ///< A batch stopped at a sequence number that skipped some.
+    std::string stream;           ///< Stream the journal belongs to. Differs from the request's when refused.
 };
 
 /**
@@ -270,52 +283,92 @@ public:
 
     /**
      * @brief Stores a request. Every access is serialised, so journals are never written concurrently.
+     * @details A batch belongs to the stream the journal holds. A batch of another stream is refused and
+     *          nothing is stored: the agent answers with a snapshot, which takes the journal over.
      */
     std::expected<Stored, std::string> store(const Request& request) {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto journal = journalFor(request.agentId);
-        if (!journal) {
-            return std::unexpected(journal.error());
+        auto entry = entryFor(request.agentId);
+        if (!entry) {
+            return std::unexpected(entry.error());
         }
+        Entry& journal = **entry;
         if (request.snapshot) {
             const std::string content = R"({"baseSeq":)" + std::to_string(request.baseSeq) +
                                         R"(,"states":)" + request.states + "}";
             if (auto saved = peacock::writeFileAtomic(dir_ / (request.agentId + ".snapshot"), content); !saved) {
                 return std::unexpected("cannot write snapshot: " + saved.error());
             }
-            if (auto rebased = (*journal)->rebase(request.baseSeq); !rebased) {
+            if (auto rebased = journal.journal.rebase(request.baseSeq); !rebased) {
                 return std::unexpected("cannot restart journal: " + rebased.error().message);
             }
-            return Stored{(*journal)->watermark(), false};
+            if (auto adopted = adoptStream(request.agentId, journal, request.stream); !adopted) {
+                return std::unexpected(adopted.error());
+            }
+            return Stored{journal.journal.watermark(), false, journal.stream};
+        }
+        if (!journal.stream.empty() && journal.stream != request.stream) {
+            return Stored{journal.journal.watermark(), false, journal.stream};
+        }
+        if (auto adopted = adoptStream(request.agentId, journal, request.stream); !adopted) {
+            return std::unexpected(adopted.error());
         }
         for (const Item& item : request.items) {
-            const auto outcome = (*journal)->accept(item.seq, item.payload);
+            const auto outcome = journal.journal.accept(item.seq, item.payload);
             if (!outcome) {
                 return std::unexpected("cannot store event: " + outcome.error().message);
             }
             if (*outcome == peacock::JournalOutcome::Gap) {
-                return Stored{(*journal)->watermark(), true};
+                return Stored{journal.journal.watermark(), true, journal.stream};
             }
         }
-        return Stored{(*journal)->watermark(), false};
+        return Stored{journal.journal.watermark(), false, journal.stream};
     }
 
 private:
-    std::expected<peacock::EventJournal*, std::string> journalFor(const std::string& agentId) {
+    /// A journal and the stream it belongs to.
+    struct Entry {
+        peacock::EventJournal journal;  ///< Stored events of the agent.
+        std::string stream;             ///< Stream identifier; empty until the first batch or snapshot.
+    };
+
+    /**
+     * @brief Returns the entry of an agent, opening its journal and reading its stream on first use.
+     */
+    std::expected<Entry*, std::string> entryFor(const std::string& agentId) {
         auto found = journals_.find(agentId);
         if (found == journals_.end()) {
             auto opened = peacock::EventJournal::open(dir_ / (agentId + ".journal"));
             if (!opened) {
                 return std::unexpected("cannot open journal: " + opened.error().message);
             }
-            found = journals_.emplace(agentId, std::move(*opened)).first;
+            std::string stream;
+            std::ifstream in(dir_ / (agentId + ".stream"), std::ios::binary);
+            if (in) {
+                stream.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            found = journals_.emplace(agentId, Entry{std::move(*opened), stream}).first;
         }
         return &found->second;
     }
 
+    /**
+     * @brief Records the stream a journal belongs to, on disk and in memory.
+     */
+    std::expected<void, std::string> adoptStream(const std::string& agentId, Entry& entry, const std::string& stream) {
+        if (entry.stream == stream) {
+            return {};
+        }
+        if (auto saved = peacock::writeFileAtomic(dir_ / (agentId + ".stream"), stream); !saved) {
+            return std::unexpected("cannot record stream: " + saved.error());
+        }
+        entry.stream = stream;
+        return {};
+    }
+
     std::filesystem::path dir_;
     std::mutex mutex_;
-    std::map<std::string, peacock::EventJournal> journals_;
+    std::map<std::string, Entry> journals_;
 };
 
 /**
@@ -332,10 +385,7 @@ std::expected<std::string, std::string> loadOrCreateEpoch(const std::filesystem:
             return epoch;
         }
     }
-    std::random_device device;
-    char buffer[17];
-    std::snprintf(buffer, sizeof(buffer), "%08x%08x", device(), device());
-    const std::string epoch = buffer;
+    const std::string epoch = peacock::newIdentifier();
     if (auto written = peacock::writeFileAtomic(file, epoch); !written) {
         return std::unexpected("cannot write epoch: " + written.error());
     }
@@ -422,7 +472,8 @@ int main(int argc, char** argv) {
             return;
         }
         res.set_content(R"({"ackedSeq":)" + std::to_string(stored->watermark) + R"(,"gap":)" +
-                            (stored->gap ? "true" : "false") + R"(,"epoch":)" + jsonQuote(*epoch) + "}",
+                            (stored->gap ? "true" : "false") + R"(,"epoch":)" + jsonQuote(*epoch) +
+                            R"(,"stream":)" + jsonQuote(stored->stream) + "}",
                         "application/json");
     });
 

@@ -6,9 +6,10 @@
  * order, and acknowledges what the dispatcher has stored. A failed delivery is retried with exponential
  * backoff and jitter, and the events stay in the log until they are acknowledged.
  *
- * Every answer of the dispatcher names its database (the epoch). If the epoch is not the one this agent
- * knows, the dispatcher has lost the stream: the agent sends a snapshot of the current states instead of its
- * log, and the snapshot acknowledges every event it covers.
+ * Every answer of the dispatcher names its database (the epoch) and the stream it holds for this agent. If
+ * the epoch is not the one this agent knows, the dispatcher has lost the stream; if the stream is not this
+ * agent's, the agent's log is a new one (its file was lost). In both cases the agent sends a snapshot of the
+ * current states instead of its log, and the snapshot acknowledges every event it covers.
  */
 #ifndef PEACOCK_AGENT_EVENT_SENDER_HPP
 #define PEACOCK_AGENT_EVENT_SENDER_HPP
@@ -49,6 +50,7 @@ using SnapshotProvider = std::function<std::expected<Snapshot, std::string>()>;
 struct CentralSettings {
     AgentEndpoint endpoint;                       ///< Dispatcher address and certificates.
     std::string agentId;                          ///< Identifier of this agent in the dispatcher.
+    std::string streamId;                         ///< Identifier of this agent's event stream; new when the log is new.
     std::filesystem::path epochFile;              ///< Where the epoch of the dispatcher's database is kept.
     std::size_t batchSize = 100;                  ///< Maximum events per request.
     std::chrono::milliseconds idleInterval{500};  ///< Wait between checks when nothing is pending.
@@ -89,6 +91,7 @@ private:
     struct Reply {
         std::uint64_t ackedSeq = 0;  ///< Highest sequence number the dispatcher has stored.
         std::string epoch;           ///< Identifier of the dispatcher's database.
+        std::string stream;          ///< Stream the dispatcher holds for this agent.
     };
 
     /**

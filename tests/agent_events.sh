@@ -286,6 +286,30 @@ wait_journal run-6 TERMINATED 100 || fail "receiver never got TERMINATED for run
 wait_delivered 50 || fail "run-6 events were not acknowledged, $(agent_pending) pending"
 journal_is_exact || fail "after the snapshot the journal has a duplicate or a gap"
 
+# 6. The agent's event log is lost while the stream file survives. The new log starts its sequence numbers
+#    at 1 again, which the receiver must not mix with the old stream: the agent sends a snapshot, the receiver
+#    takes the journal over for the new stream, and events continue from there.
+kill -KILL "$AGENT_PID" 2>/dev/null
+wait "$AGENT_PID" 2>/dev/null
+AGENT_PID=""
+old_stream=$(cat "$EVENTS.stream")
+rm -f "$EVENTS"
+start_agent || exit 1
+new_stream=$(cat "$EVENTS.stream")
+[ "$old_stream" != "$new_stream" ] || fail "a lost event log kept its stream"
+code=$(api_start run-7)
+[ "$code" = "202" ] || fail "start run-7 returned $code, expected 202"
+for _ in $(seq 1 100); do
+    [ "$(cat "$TMP/runs/run-7/state" 2>/dev/null)" = "TERMINATED" ] && break
+    sleep 0.2
+done
+wait_delivered 100 || fail "events of the new stream were not acknowledged, $(agent_pending) pending"
+[ "$(cat "$TMP/journal/node-a.stream" 2>/dev/null)" = "$new_stream" ] \
+    || fail "the receiver did not take the new stream over"
+grep -q '"attemptId":"run-7","state":"TERMINATED"' "$TMP/journal/node-a.snapshot" "$JOURNAL" 2>/dev/null \
+    || fail "run-7 TERMINATED reached neither the snapshot nor the journal"
+journal_is_exact || fail "after the stream change the journal has a duplicate or a gap"
+
 if [ "$failures" -ne 0 ]; then
     echo "agent_events: $failures check(s) failed; logs in $TMP" >&2
     KEEP=1

@@ -104,15 +104,17 @@ std::expected<EventSender::Reply, std::string> EventSender::post(const std::stri
     const auto& members = object->get();
     const auto acked = members.find("ackedSeq");
     const auto epoch = members.find("epoch");
-    if (acked == members.end() || epoch == members.end()) {
-        return std::unexpected("dispatcher answer lacks ackedSeq or epoch");
+    const auto stream = members.find("stream");
+    if (acked == members.end() || epoch == members.end() || stream == members.end()) {
+        return std::unexpected("dispatcher answer lacks ackedSeq, epoch or stream");
     }
     const auto ackedValue = acked->second.asInt64();
     const auto epochValue = epoch->second.asString();
-    if (!ackedValue || *ackedValue < 0 || !epochValue || epochValue->empty()) {
-        return std::unexpected("dispatcher answer has a bad ackedSeq or epoch");
+    const auto streamValue = stream->second.asString();
+    if (!ackedValue || *ackedValue < 0 || !epochValue || epochValue->empty() || !streamValue) {
+        return std::unexpected("dispatcher answer has a bad ackedSeq, epoch or stream");
     }
-    return Reply{static_cast<std::uint64_t>(*ackedValue), *epochValue};
+    return Reply{static_cast<std::uint64_t>(*ackedValue), *epochValue, *streamValue};
 }
 
 void EventSender::acknowledge(std::uint64_t seq) {
@@ -138,11 +140,15 @@ std::expected<void, std::string> EventSender::resynchronise() {
     if (!snapshot) {
         return std::unexpected("cannot take snapshot: " + snapshot.error());
     }
-    const std::string body = R"({"agentId":)" + quote(settings_.agentId) + R"(,"snapshot":{"baseSeq":)" +
+    const std::string body = R"({"agentId":)" + quote(settings_.agentId) + R"(,"stream":)" +
+                             quote(settings_.streamId) + R"(,"snapshot":{"baseSeq":)" +
                              std::to_string(snapshot->baseSeq) + R"(,"states":)" + snapshot->statesJson + "}}";
     const auto reply = post(body);
     if (!reply) {
         return std::unexpected(reply.error());
+    }
+    if (reply->stream != settings_.streamId) {
+        return std::unexpected("dispatcher did not take the snapshot of this stream");
     }
     if (reply->ackedSeq != snapshot->baseSeq) {
         return std::unexpected("dispatcher stored base " + std::to_string(reply->ackedSeq) + " instead of " +
@@ -171,7 +177,8 @@ void EventSender::run(const std::atomic<bool>& stop) {
         }
 
         // The batch is embedded as it is: each payload is a JSON object written by eventPayload().
-        std::string body = R"({"agentId":)" + quote(settings_.agentId) + R"(,"events":[)";
+        std::string body = R"({"agentId":)" + quote(settings_.agentId) + R"(,"stream":)" +
+                           quote(settings_.streamId) + R"(,"events":[)";
         for (std::size_t i = 0; i < batch.size(); ++i) {
             if (i > 0) {
                 body += ',';
@@ -192,11 +199,13 @@ void EventSender::run(const std::atomic<bool>& stop) {
             continue;
         }
 
-        // The dispatcher's database is not the one this agent synchronised with: it has lost this stream,
-        // so the log cannot be replayed. A fresh agent with nothing acknowledged yet simply starts one.
-        const bool unknownStream = knownEpoch_.empty() ? ackedBefore > 0 : reply->epoch != knownEpoch_;
+        // The dispatcher does not hold this agent's current stream, or its database is not the one this agent
+        // synchronised with. Either way the log cannot be replayed: a snapshot takes over. A fresh agent with
+        // nothing acknowledged yet simply starts its stream.
+        const bool unknownStream = reply->stream != settings_.streamId ||
+                                   (knownEpoch_.empty() ? ackedBefore > 0 : reply->epoch != knownEpoch_);
         if (unknownStream) {
-            std::fprintf(stderr, "event sender: dispatcher has no record of this agent's events; sending a snapshot\n");
+            std::fprintf(stderr, "event sender: dispatcher does not hold this agent's current events; sending a snapshot\n");
             std::fflush(stderr);
             if (const auto synced = resynchronise(); !synced) {
                 fail(synced.error());

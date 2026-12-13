@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string_view>
 #include <system_error>
 #include <unistd.h>
@@ -37,6 +38,13 @@ std::expected<std::uint64_t, EventLogError> parseSeq(std::string_view text) {
 constexpr std::string_view kBasePrefix = "#base ";
 
 }  // namespace
+
+std::string newIdentifier() {
+    std::random_device device;
+    char buffer[17];
+    std::snprintf(buffer, sizeof(buffer), "%08x%08x", device(), device());
+    return buffer;
+}
 
 bool isValidAgentId(std::string_view agentId) {
     if (agentId.empty() || agentId.size() > 64) {

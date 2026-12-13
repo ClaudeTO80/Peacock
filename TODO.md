@@ -77,7 +77,8 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [x] Ordine evento-stato: il log viene scritto prima dello stato (`logged_state` nella directory del tentativo). Dopo un crash, all'avvio e a ogni poll il monitor confronta `logged_state` con lo stato e ri-logga lo stato corrente se differiscono; un tentativo senza `logged_state` (precedente alla consegna) viene adottato senza invii. Test: scenario 4.
 - [ ] Il centrale `peacock_central` è un ricevitore minimo: manca la coda, la macchina a stati dei run e la raccolta dei run. È il dispatcher completo, non ancora avviato.
 - [ ] `--drop-replies` è un hook di test del centrale: resta nel binario, non va usato in produzione.
-- [ ] Perdita del DB dell'agente (non del centrale): oggi, se `events.log` viene cancellato, il `seq` riparte da 1 e il centrale risponde con un `ackedSeq` maggiore del log, causando errori ripetuti. Serve un'epoca anche lato agente.
+- [x] Perdita del DB dell'agente (non del centrale): se `events.log` viene cancellato, il `seq` ripartiva da 1 e il centrale rispondeva con un `ackedSeq` maggiore, causando errori ripetuti.
+  Fatto: ogni log dell'agente ha un identificativo di stream (file `<events>.stream`). Il centrale salva lo stream per agente e rifiuta batch di un altro stream; con uno stream nuovo l'agente invia uno snapshot e il centrale riprende da quella base. Test: `tests/agent_events.sh`, scenario 6.
 - [ ] Misura del throughput di consegna con molti agenti, e calibrazione della dimensione del batch (oggi 100 eventi per richiesta).
 - [ ] Ogni poll del monitor rilegge `logged_state` di tutti i tentativi: da misurare con molti tentativi, eventualmente con un indice in memoria.
 

@@ -27,6 +27,12 @@ namespace peacock {
 bool isValidAgentId(std::string_view agentId);
 
 /**
+ * @brief Returns a new random identifier: 16 hexadecimal characters.
+ * @details Used for the epoch of a receiver and for the stream of an agent. Two calls never repeat in practice.
+ */
+std::string newIdentifier();
+
+/**
  * @brief What the journal did with an offered event.
  */
 enum class JournalOutcome {
