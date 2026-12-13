@@ -7,6 +7,8 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace peacock {
 
@@ -50,8 +52,13 @@ public:
     /** @brief Sends `GET path`. */
     [[nodiscard]] std::expected<AgentReply, AgentError> get(std::string_view path) const;
 
-    /** @brief Sends `POST path` with a JSON body. */
-    [[nodiscard]] std::expected<AgentReply, AgentError> post(std::string_view path, std::string_view body) const;
+    /**
+     * @brief Sends `POST path` with a JSON body and optional extra headers.
+     * @param headers Name and value pairs added to the request, for example `Authorization`.
+     */
+    [[nodiscard]] std::expected<AgentReply, AgentError> post(
+        std::string_view path, std::string_view body,
+        const std::vector<std::pair<std::string, std::string>>& headers = {}) const;
 
 private:
     AgentEndpoint endpoint_;

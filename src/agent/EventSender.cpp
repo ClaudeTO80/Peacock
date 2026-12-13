@@ -86,7 +86,15 @@ void EventSender::pause(std::chrono::milliseconds duration, const std::atomic<bo
 
 std::expected<EventSender::Reply, std::string> EventSender::post(const std::string& body) const {
     const AgentClient client(settings_.endpoint);
-    const auto answer = client.post("/events", body);
+    std::vector<std::pair<std::string, std::string>> headers;
+    if (settings_.token) {
+        auto token = settings_.token();
+        if (!token) {
+            return std::unexpected(token.error());
+        }
+        headers.emplace_back("Authorization", "Bearer " + *token);
+    }
+    const auto answer = client.post("/events", body, headers);
     if (!answer) {
         return std::unexpected(answer.error().message);
     }

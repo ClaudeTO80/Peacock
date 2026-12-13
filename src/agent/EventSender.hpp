@@ -54,6 +54,8 @@ struct CentralSettings {
     std::filesystem::path epochFile;              ///< Where the epoch of the dispatcher's database is kept.
     std::size_t batchSize = 100;                  ///< Maximum events per request.
     std::chrono::milliseconds idleInterval{500};  ///< Wait between checks when nothing is pending.
+    /// Produces the token sent with each request (`Authorization: Bearer`). Empty: no token is sent.
+    std::function<std::expected<std::string, std::string>()> token;
 };
 
 /**

@@ -72,6 +72,8 @@ for name in agent central; do
         -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1 || exit 1
 done
 
+echo 'operator-test-token' > "$TMP/admin-token"
+
 AGENT_PORT=$((20000 + $$ % 20000))
 CENTRAL_PORT=$((AGENT_PORT + 1))
 AGENT_BASE="https://127.0.0.1:$AGENT_PORT"
@@ -94,6 +96,7 @@ wait_health() {
 start_central() {
     "$TMP/bin/peacock_central" "$CENTRAL_PORT" --cert "$TMP/central.pem" --key "$TMP/central-key.pem" \
         --client-ca "$TMP/ca.pem" --journal-dir "$TMP/journal" --drop-replies "$1" \
+        --db "$TMP/trust.db" --admin-token-file "$TMP/admin-token" \
         >>"$TMP/central.log" 2>&1 &
     CENTRAL_PID=$!
     wait_health "--cacert $TMP/central.pem --cert $TMP/client.pem --key $TMP/client-key.pem" "$CENTRAL_BASE" \
@@ -111,9 +114,18 @@ start_agent() {
         --client-ca "$TMP/ca.pem" --runs-dir "$TMP/runs" --templates-dir "$TMP/templates" \
         --poll-ms 200 --max-jobs 2 --central "127.0.0.1:$CENTRAL_PORT" \
         --central-ca "$TMP/central.pem" --central-cert "$TMP/client.pem" --central-key "$TMP/client-key.pem" \
-        --agent-id node-a --events-file "$EVENTS" >>"$TMP/agent.log" 2>&1 &
+        --agent-id node-a --identity-dir "$TMP/identity" --events-file "$EVENTS" >>"$TMP/agent.log" 2>&1 &
     AGENT_PID=$!
     wait_health "$OPERATOR_ARGS" "$AGENT_BASE" || { fail "agent did not start; see $TMP/agent.log"; return 1; }
+}
+
+# Operator step: the receiver accepts node-a's key only after this. The agent retries its enrollment until then.
+allow_agent() {
+    # shellcheck disable=SC2086
+    code=$(curl -s -o "$TMP/allow.body" -w '%{http_code}' --cacert "$TMP/central.pem" --cert "$TMP/client.pem" \
+        --key "$TMP/client-key.pem" -X POST "$CENTRAL_BASE/allow" -H 'Content-Type: application/json' \
+        -H 'Authorization: Bearer operator-test-token' -d '{"agentId":"node-a"}')
+    [ "$code" = "200" ] || fail "allow node-a returned $code: $(cat "$TMP/allow.body" 2>/dev/null)"
 }
 
 # Sends a request to the agent and leaves the body in $TMP/body. Prints the HTTP status.
@@ -174,6 +186,7 @@ journal_count() {
 
 # 1. Normal delivery.
 start_central 0 || exit 1
+allow_agent
 start_agent || exit 1
 code=$(api_start run-1)
 [ "$code" = "202" ] || fail "start run-1 returned $code, expected 202"

@@ -58,11 +58,15 @@ std::expected<AgentReply, AgentError> AgentClient::get(std::string_view path) co
     return perform(endpoint_, [&target](httplib::SSLClient& client) { return client.Get(target); });
 }
 
-std::expected<AgentReply, AgentError> AgentClient::post(std::string_view path, std::string_view body) const {
+std::expected<AgentReply, AgentError> AgentClient::post(
+    std::string_view path, std::string_view body,
+    const std::vector<std::pair<std::string, std::string>>& headers) const {
     const std::string target(path);
     const std::string payload(body);
+    httplib::Headers extra;
+    for (const auto& [name, value] : headers) extra.emplace(name, value);
     return perform(endpoint_, [&](httplib::SSLClient& client) {
-        return client.Post(target, payload, "application/json");
+        return client.Post(target, extra, payload, "application/json");
     });
 }
 

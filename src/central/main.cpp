@@ -2,7 +2,13 @@
  * @file main.cpp
  * @brief Receiving end of the agent event stream: stores each agent's events once and acknowledges them.
  *
- * Serves `POST /events` and `GET /health` over mutual TLS.
+ * Serves over mutual TLS: `GET /health`; `POST /events` (agent batches and snapshots, authenticated by an agent
+ * token); `POST /enroll` (an agent registers its public key, proving it holds the private key); and, for the
+ * operator only, `POST /allow` and `POST /revoke`, which need the admin token. See Trust for the rules.
+ *
+ * The trust record lives in `--db` (SQLite). Revocation is `kid` (default: removing an agent's key stops all its
+ * tokens) or `jti` (single tokens are refused by identifier until they expire); the mode is stored in the
+ * database and a database made in one mode is refused in the other.
  *
  * `POST /events` carries either a batch, `{"agentId": ..., "events": [{"seq": N, "event": {...}}, ...]}`, or a
  * snapshot, `{"agentId": ..., "snapshot": {"baseSeq": B, "states": [{"attemptId": ..., "state": ...}, ...]}}`.
@@ -15,19 +21,20 @@
  * for the agent, so the agent knows what it may drop from its log. E identifies this receiver's database: it
  * is created when the journal directory is first used, kept in `epoch`, and changes when the database is lost.
  *
- * Usage: `peacock_central PORT --cert CERT.pem --key KEY.pem --client-ca CA.pem [--journal-dir DIR]
- *         [--drop-replies N]`
+ * Usage: `peacock_central PORT --cert CERT.pem --key KEY.pem --client-ca CA.pem --admin-token-file FILE
+ *         [--journal-dir DIR] [--db FILE] [--revocation kid|jti] [--drop-replies N]`
  *
  * `--drop-replies N` is a test hook: the first N requests are stored, but their answer is replaced by `503`,
  * which makes the agent send them again.
  *
- * Exit status: 0 on normal shutdown, 2 on invalid arguments or unusable TLS files, 1 if the port cannot be
- * bound or the journal directory cannot be used.
+ * Exit status: 0 on normal shutdown, 2 on invalid arguments or unusable TLS or admin token files, 1 if the port
+ * cannot be bound, the journal directory cannot be used, or the trust database cannot be opened.
  */
 #include <httplib.h>
 
 #include "Peacock/AtomicFile.hpp"
 #include "Peacock/EventJournal.hpp"
+#include "Peacock/Trust.hpp"
 
 #include <TK4CPP/JSON/Json.h>
 #include <TK4CPP/JSON/Value.h>
@@ -73,6 +80,9 @@ struct Options {
     std::string keyPath;                         ///< PEM private key; required.
     std::string clientCaPath;                    ///< PEM CA that signs the agents' certificates; required.
     std::string journalDir = "peacock-journal";  ///< Database: one journal and snapshot per agent, plus the epoch.
+    std::string dbPath = "peacock-trust.db";     ///< SQLite file of the trust record.
+    std::string revocation = "kid";              ///< `kid` or `jti`; see Trust.
+    std::string adminTokenPath;                  ///< File with the operator's token; required.
     long dropReplies = 0;                        ///< Test hook: answers to withhold after storing.
 };
 
@@ -85,7 +95,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--cert" || arg == "--key" || arg == "--client-ca" || arg == "--journal-dir" ||
-            arg == "--drop-replies") {
+            arg == "--drop-replies" || arg == "--db" || arg == "--revocation" || arg == "--admin-token-file") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -98,6 +108,12 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.clientCaPath = value;
             } else if (arg == "--journal-dir") {
                 out.journalDir = value;
+            } else if (arg == "--db") {
+                out.dbPath = value;
+            } else if (arg == "--revocation") {
+                out.revocation = value;
+            } else if (arg == "--admin-token-file") {
+                out.adminTokenPath = value;
             } else {
                 char* end = nullptr;
                 const long number = std::strtol(value.c_str(), &end, 10);
@@ -118,7 +134,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
             return false;
         }
     }
-    return !out.certPath.empty() && !out.keyPath.empty() && !out.clientCaPath.empty();
+    return !out.certPath.empty() && !out.keyPath.empty() && !out.clientCaPath.empty() && !out.adminTokenPath.empty();
 }
 
 /**
@@ -407,6 +423,87 @@ std::string jsonQuote(const std::string& text) {
     return out;
 }
 
+/**
+ * @brief Reads a secret file: its text without the trailing line break.
+ */
+std::expected<std::string, std::string> readSecret(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) {
+        return std::unexpected("cannot read " + file.string());
+    }
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+    }
+    if (text.empty()) {
+        return std::unexpected(file.string() + " is empty");
+    }
+    return text;
+}
+
+/**
+ * @brief Compares two secrets in time that does not depend on where they differ.
+ */
+bool sameSecret(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    unsigned char difference = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        difference |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return difference == 0;
+}
+
+/**
+ * @brief Returns the token of an `Authorization: Bearer` header, or an empty string.
+ */
+std::string bearerToken(const httplib::Request& req) {
+    const std::string header = req.get_header_value("Authorization");
+    constexpr std::string_view prefix = "Bearer ";
+    if (header.size() <= prefix.size() || header.compare(0, prefix.size(), prefix) != 0) {
+        return {};
+    }
+    return header.substr(prefix.size());
+}
+
+/**
+ * @brief Writes a JSON error answer.
+ */
+void sendError(httplib::Response& res, int status, const std::string& message) {
+    res.status = status;
+    res.set_content(R"({"error":)" + jsonQuote(message) + "}", "application/json");
+}
+
+/**
+ * @brief Reads the string members of a JSON object body; every name must be present.
+ * @return Member name to value, or a message describing the first problem.
+ */
+std::expected<std::map<std::string, std::string>, std::string> stringMembers(const std::string& body,
+                                                                            std::initializer_list<const char*> names) {
+    const auto root = TK4CPP::JSON::parse(body);
+    if (!root) {
+        return std::unexpected("body is not valid JSON");
+    }
+    const auto object = root->asObject();
+    if (!object) {
+        return std::unexpected("body must be a JSON object");
+    }
+    std::map<std::string, std::string> out;
+    for (const char* name : names) {
+        const TK4CPP::JSON::Value* value = member(object->get(), name);
+        if (value == nullptr) {
+            return std::unexpected(std::string(name) + " is missing");
+        }
+        const auto text = value->asString();
+        if (!text) {
+            return std::unexpected(std::string(name) + " must be a string");
+        }
+        out[name] = *text;
+    }
+    return out;
+}
+
 }  // namespace
 
 /**
@@ -445,6 +542,22 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const auto mode = peacock::parseRevocationMode(options.revocation);
+    if (!mode) {
+        std::fprintf(stderr, "%s\n", mode.error().c_str());
+        return 2;
+    }
+    const auto adminSecret = readSecret(options.adminTokenPath);
+    if (!adminSecret) {
+        std::fprintf(stderr, "%s\n", adminSecret.error().c_str());
+        return 2;
+    }
+    const auto trust = peacock::Trust::open(options.dbPath, *mode, std::chrono::system_clock::now());
+    if (!trust) {
+        std::fprintf(stderr, "%s\n", trust.error().c_str());
+        return 1;
+    }
+
     Journals journals{options.journalDir};
     std::atomic<long> dropRemaining{options.dropReplies};
 
@@ -452,23 +565,117 @@ int main(int argc, char** argv) {
         res.set_content(R"({"state":"UP"})", "application/json");
     });
 
+    server.Post("/enroll", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto fields = stringMembers(req.body, {"agentId", "publicKeyPem", "proof"});
+        if (!fields) {
+            sendError(res, 400, fields.error());
+            return;
+        }
+        if (!peacock::isValidAgentId(fields->at("agentId"))) {
+            sendError(res, 400, "agentId must be 1 to 64 characters from [A-Za-z0-9_-]");
+            return;
+        }
+        const auto answer = (*trust)->enroll(fields->at("agentId"), fields->at("publicKeyPem"), fields->at("proof"),
+                                             std::chrono::system_clock::now());
+        if (answer.refusal) {
+            int status = 400;
+            if (*answer.refusal == peacock::EnrollRefusal::NotAllowed) status = 403;
+            if (*answer.refusal == peacock::EnrollRefusal::Revoked || *answer.refusal == peacock::EnrollRefusal::Conflict) {
+                status = 409;
+            }
+            sendError(res, status, answer.message);
+            return;
+        }
+        const bool created = *answer.outcome == peacock::EnrollOutcome::Created;
+        res.status = created ? 201 : 200;
+        res.set_content(created ? R"({"status":"enrolled"})" : R"({"status":"already enrolled"})", "application/json");
+    });
+
+    server.Post("/allow", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!sameSecret(bearerToken(req), *adminSecret)) {
+            sendError(res, 401, "operator token required");
+            return;
+        }
+        const auto fields = stringMembers(req.body, {"agentId"});
+        if (!fields) {
+            sendError(res, 400, fields.error());
+            return;
+        }
+        if (auto allowed = (*trust)->allow(fields->at("agentId")); !allowed) {
+            sendError(res, 400, allowed.error());
+            return;
+        }
+        res.set_content(R"({"status":"allowed"})", "application/json");
+    });
+
+    server.Post("/revoke", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!sameSecret(bearerToken(req), *adminSecret)) {
+            sendError(res, 401, "operator token required");
+            return;
+        }
+        std::expected<void, std::string> done;
+        if (*mode == peacock::RevocationMode::Kid) {
+            const auto fields = stringMembers(req.body, {"agentId"});
+            if (!fields) {
+                sendError(res, 400, fields.error());
+                return;
+            }
+            done = (*trust)->revokeAgent(fields->at("agentId"));
+        } else {
+            const auto root = TK4CPP::JSON::parse(req.body);
+            if (!root || !root->asObject()) {
+                sendError(res, 400, "body must be a JSON object");
+                return;
+            }
+            const auto object = root->asObject();
+            const TK4CPP::JSON::Value* jti = member(object->get(), "jti");
+            const TK4CPP::JSON::Value* expires = member(object->get(), "expiresAt");
+            if (jti == nullptr || expires == nullptr) {
+                sendError(res, 400, "jti and expiresAt are required in jti mode");
+                return;
+            }
+            const auto jtiText = jti->asString();
+            const auto expiresSeconds = expires->asInt64();
+            if (!jtiText || !expiresSeconds) {
+                sendError(res, 400, "jti must be a string and expiresAt an integer (seconds since the epoch)");
+                return;
+            }
+            done = (*trust)->revokeToken(*jtiText,
+                                         std::chrono::system_clock::time_point{std::chrono::seconds{*expiresSeconds}});
+        }
+        if (!done) {
+            sendError(res, 400, done.error());
+            return;
+        }
+        res.set_content(R"({"status":"revoked"})", "application/json");
+    });
+
     server.Post("/events", [&](const httplib::Request& req, httplib::Response& res) {
         const auto request = parseRequest(req.body);
         if (!request) {
-            res.status = 400;
-            res.set_content(R"({"error":)" + jsonQuote(request.error()) + "}", "application/json");
+            sendError(res, 400, request.error());
             return;
+        }
+        const auto claims = (*trust)->authenticate(bearerToken(req), request->agentId, std::chrono::system_clock::now());
+        if (!claims) {
+            std::fprintf(stderr, "refused agent=%s: %s\n", request->agentId.c_str(), claims.error().c_str());
+            sendError(res, 401, claims.error());
+            return;
+        }
+        if (*mode == peacock::RevocationMode::Jti) {
+            std::fprintf(stderr, "accepted agent=%s jti=%s expires=%lld\n", request->agentId.c_str(),
+                         claims->tokenId.c_str(),
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(
+                                                    claims->expiresAt.time_since_epoch()).count()));
         }
         const auto stored = journals.store(*request);
         if (!stored) {
-            res.status = 500;
-            res.set_content(R"({"error":)" + jsonQuote(stored.error()) + "}", "application/json");
+            sendError(res, 500, stored.error());
             return;
         }
         // Test hook: the request is stored, but the agent does not learn it.
         if (dropRemaining.fetch_sub(1) > 0) {
-            res.status = 503;
-            res.set_content(R"({"error":"reply withheld by --drop-replies"})", "application/json");
+            sendError(res, 503, "reply withheld by --drop-replies");
             return;
         }
         res.set_content(R"({"ackedSeq":)" + std::to_string(stored->watermark) + R"(,"gap":)" +

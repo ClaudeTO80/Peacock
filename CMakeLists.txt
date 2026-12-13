@@ -37,6 +37,9 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/3rdParty/tk4cpp/cmake
 include(TK4CPPModule)
 add_subdirectory(3rdParty/tk4cpp/modules/Process)
 add_subdirectory(3rdParty/tk4cpp/modules/JSON)
+add_subdirectory(3rdParty/tk4cpp/modules/Crypto)
+add_subdirectory(3rdParty/tk4cpp/modules/JWT)
+add_subdirectory(3rdParty/tk4cpp/modules/DB)
 
 add_library(peacock_core
     src/EventLog.cpp
@@ -64,8 +67,8 @@ if(PEACOCK_BUILD_AGENT OR PEACOCK_BUILD_DISPATCH)
 endif()
 
 if(PEACOCK_BUILD_AGENT)
-    add_executable(peacock_agent src/agent/main.cpp src/agent/EventSender.cpp)
-    target_link_libraries(peacock_agent PRIVATE peacock_core peacock_client httplib::httplib TK4CPP::Process TK4CPP::JSON)
+    add_executable(peacock_agent src/agent/main.cpp src/agent/EventSender.cpp src/agent/Identity.cpp)
+    target_link_libraries(peacock_agent PRIVATE peacock_core peacock_client httplib::httplib TK4CPP::Process TK4CPP::JSON TK4CPP::JWT TK4CPP::Crypto)
     target_compile_definitions(peacock_agent PRIVATE PEACOCK_VERSION="${PROJECT_VERSION}")
     target_compile_options(peacock_agent PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -74,9 +77,15 @@ if(PEACOCK_BUILD_AGENT)
     target_compile_options(peacock_wrapper PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# The dispatcher's trust record: agents, their pinned keys and revocations, kept in a database.
+add_library(peacock_trust STATIC src/central/Trust.cpp)
+target_include_directories(peacock_trust PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(peacock_trust PUBLIC TK4CPP::JWT TK4CPP::Crypto TK4CPP::DB peacock_core)
+target_compile_options(peacock_trust PRIVATE -Wall -Wextra -Wpedantic)
+
 if(PEACOCK_BUILD_CENTRAL)
     add_executable(peacock_central src/central/main.cpp)
-    target_link_libraries(peacock_central PRIVATE peacock_core httplib::httplib TK4CPP::JSON)
+    target_link_libraries(peacock_central PRIVATE peacock_core peacock_trust httplib::httplib TK4CPP::JSON TK4CPP::JWT TK4CPP::Crypto)
     target_compile_options(peacock_central PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
@@ -156,6 +165,10 @@ if(PEACOCK_BUILD_TESTS)
                              $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>
                              $<TARGET_FILE:peacock_central>)
             set_tests_properties(agent_events PROPERTIES SKIP_RETURN_CODE 77)
+            add_test(NAME agent_trust
+                     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_trust.sh
+                             $<TARGET_FILE:peacock_central>)
+            set_tests_properties(agent_trust PROPERTIES SKIP_RETURN_CODE 77)
         endif()
         if(PEACOCK_BUILD_DISPATCH)
             add_test(NAME dispatch_mtls

@@ -29,6 +29,7 @@
 #include "Peacock/Scheduler.hpp"
 #include "Peacock/SystemMemory.hpp"
 #include "EventSender.hpp"
+#include "Peacock/Identity.hpp"
 
 #include <TK4CPP/Process.hpp>
 
@@ -107,6 +108,7 @@ struct Options {
     std::string centralCertPath;           ///< PEM client certificate this agent presents to the dispatcher.
     std::string centralKeyPath;            ///< PEM private key of centralCertPath.
     std::string agentId;                   ///< Identifier of this agent in the dispatcher.
+    std::string identityDir = "peacock-identity";  ///< Holds the agent's private key (agent.key).
     std::string eventsFile = "peacock-events.log";  ///< Durable log of run-state events.
 };
 
@@ -146,7 +148,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
         if (arg == "--cert" || arg == "--key" || arg == "--client-ca" || arg == "--runs-dir" || arg == "--templates-dir" ||
             arg == "--orphan-timeout" || arg == "--poll-ms" || arg == "--max-jobs" ||
             arg == "--aging-minutes" || arg == "--reserve-after-minutes" || arg == "--central" ||
-            arg == "--central-ca" || arg == "--central-cert" || arg == "--central-key" ||
+            arg == "--central-ca" || arg == "--central-cert" || arg == "--central-key" || arg == "--identity-dir" ||
             arg == "--agent-id" || arg == "--events-file") {
             if (i + 1 >= argc) {
                 return false;
@@ -166,6 +168,8 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.centralCertPath = value;
             } else if (arg == "--central-key") {
                 out.centralKeyPath = value;
+            } else if (arg == "--identity-dir") {
+                out.identityDir = value;
             } else if (arg == "--agent-id") {
                 out.agentId = value;
             } else if (arg == "--events-file") {
@@ -550,7 +554,7 @@ int main(int argc, char** argv) {
                      "[--templates-dir DIR] [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] "
                      "[--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M] "
                      "[--central HOST:PORT --central-ca CA.pem --central-cert CERT.pem --central-key KEY.pem "
-                     "--agent-id ID] [--events-file FILE] "
+                     "--agent-id ID] [--identity-dir DIR] [--events-file FILE] "
                      "(TLS and client certificates are required; peacock_wrapper must sit next to the agent)\n",
                      argv[0]);
         return 2;
@@ -799,7 +803,15 @@ int main(int argc, char** argv) {
     // Delivery to the dispatcher runs in its own thread and never blocks a run or a request.
     std::atomic<bool> senderStop{false};
     std::thread sender;
+    // Lives for the whole run: the sender signs every request with it.
+    std::optional<peacock::AgentIdentity> identity;
     if (deliverEvents) {
+        auto loaded = peacock::AgentIdentity::loadOrCreate(options.identityDir, options.agentId);
+        if (!loaded) {
+            std::fprintf(stderr, "%s\n", loaded.error().c_str());
+            return 1;
+        }
+        identity = std::move(*loaded);
         const auto colon = options.centralAddress.rfind(':');
         peacock::CentralSettings settings;
         settings.endpoint.host = options.centralAddress.substr(0, colon);
@@ -810,6 +822,15 @@ int main(int argc, char** argv) {
         settings.agentId = options.agentId;
         settings.streamId = streamId;
         settings.epochFile = options.eventsFile + ".epoch";
+        settings.token = [&identity] { return identity->issueToken(std::chrono::system_clock::now()); };
+        // The dispatcher must hold this agent's key before it accepts events. Waiting here delays the start of
+        // the agent's service until the operator has allowed it; the delay is bounded.
+        const auto enrolled = peacock::enrollWithCentral(settings.endpoint, *identity, std::chrono::seconds{600},
+                                                         std::chrono::milliseconds{2000});
+        if (!enrolled) {
+            std::fprintf(stderr, "cannot enroll with %s: %s\n", options.centralAddress.c_str(), enrolled.error().c_str());
+            return 1;
+        }
         // Taken from the state files under the queue lock, so no transition is half applied; the base is the
         // last event logged, and every state change happens under that same lock.
         peacock::SnapshotProvider snapshot = [&registry, &eventLog, &eventsMutex]()

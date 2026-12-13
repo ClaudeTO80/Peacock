@@ -47,10 +47,10 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 
 - [x] Modulo `Process`: su `2147923` esistono `identity()`, `probe_identity()`, `resource_usage()`, `child_exited()` e `ExitStatus::killed_by_request` (verificato nei sorgenti; usato dal wrapper e dall'agente).
 - [x] Modulo `Process`: usato da `peacock_wrapper` e da `start_detached` dell'agente; verificati exit code, stdout e cancel marker con processi reali. Non verificati: job con molto output, processi con figli, Windows.
-- [ ] Modulo `JWT`: su `2147923` supporta solo HS256 e non scrive né controlla `jti`. Manca una denylist di revoca: va implementata in TK4CPP prima dell'uso in Peacock.
+- [x] Modulo `JWT`: `Signer`/`Verifier` asimmetrici (EdDSA), `Verifier::removeKey`, `RevocationList` per `jti` (in memoria: il centrale la ricarica dal DB). In TK4CPP `main` a `6304d81`. Il modulo usa i traits nlohmann-json e non include picojson: con picojson si aveva una violazione ODR che rompeva la firma dei token in un programma che usa anche `TK4CPP::JSON`.
 - [x] Modulo `Zip`: usa libzip (`find_package(libzip 1.11)` o vendored), non miniz. Il riferimento a miniz nelle note precedenti è errato.
 - [ ] Modulo `Zip`: testare zip64 con un file da 5 GB.
-- [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi (JSONCPP, PICOJSON o NLOHMANN).
+- [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi (JSONCPP, PICOJSON o NLOHMANN). Nota: con PICOJSON il modulo JWT non può coesistere nello stesso binario senza `PICOJSON_USE_INT64` coerente; oggi JWT non usa più picojson.
 - [ ] Difetto in `TK4CPP::Process` (`start_detached`, `ProcessPosix.cpp`): il figlio prima di `exec` eredita il capo di scrittura della pipe `gate` e gli handler di segnale dell'agente. Se l'agente muore tra la `fork` e la scrittura del byte `g`, il figlio resta bloccato e ignora `SIGTERM`. Emerso con ASan su `agent_late_wrapper_restart`, che si blocca e lascia un processo orfano. Da correggere nel submodule, che qui non si modifica.
 
 ## Dispatcher
@@ -135,3 +135,17 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [ ] Workflow CI con matrice GCC/Clang su Linux e Windows, e sanitizer come job separati.
 - [ ] README allineato a ogni merge: oggi descrive ancora la 0.1.0 e non l'agente attuale.
 - [ ] CHANGELOG e tag di release.
+
+## Identità e revoca (ramo `feature/identity-trust`)
+
+- [x] Chiave per agente: `peacock::AgentIdentity` crea `agent.key` (Ed25519, PKCS8, 0600) una sola volta in `--identity-dir`; non sovrascrive una chiave esistente.
+- [x] Enrollment: l'agente invia la chiave pubblica e una prova di possesso (token firmato con la chiave privata). Il centrale risponde 201 (registrata), 200 (già registrata con la stessa chiave), 403 (non ancora consentito dall'operatore: l'agente riprova ogni 2 s per 10 min), 409 (chiave diversa o agente revocato), 400 (prova o chiave non valida).
+- [x] Operatore: `POST /allow` e `POST /revoke` richiedono il token amministratore (`--admin-token-file`), che gli agenti non ricevono. Senza, un agente con un certificato valido potrebbe revocare un altro agente.
+- [x] Revoca per agente (`--revocation kid`): la chiave viene rimossa dal verificatore, e l'agente non può più registrarsi.
+- [x] Revoca per token (`--revocation jti`): `{jti, expiresAt}` rifiuta quel solo token fino alla scadenza. Il centrale logga `jti` ed `exp` di ogni token accettato, perché l'operatore lo deve conoscere per revocarlo.
+- [x] Denylist persistente su `TK4CPP::DB` (SQLite, `--db`): tabelle `allowed_agents`, `revoked_tokens`, `meta`. La modalità è salvata nel DB: un DB creato in una modalità viene rifiutato nell'altra.
+- [x] Verifica: `tests/agent_trust.sh` (curl e openssl, firma i token da sé) e `tests/agent_events.sh` con l'agente reale. `ctest` Peacock 17 di 17.
+- [ ] File di configurazione per il centrale e per l'agente (formato non ancora deciso: TOML, INI o JSON). Oggi tutto è via flag.
+- [ ] Limite noto della modalità `jti`: un token revocato non ferma un agente che continua a emetterne di nuovi. Per bloccare un agente serve `kid`.
+- [ ] Un agente revocato riceve 401 su `/events` e riprova all'infinito con il backoff del sender. Manca un codice di uscita o uno stato dedicato.
+- [ ] Il centrale rifiuta `/events` senza token (401). Gli script di test vecchi che non registrano l'agente vanno aggiornati (già fatto per `agent_events.sh`).
