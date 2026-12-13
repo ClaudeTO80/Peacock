@@ -40,12 +40,22 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Lancio fuori dal lock della coda: `planDispatch` sceglie sotto lock, `runLaunches` avvia i wrapper senza. Un `/cancel` durante un lancio lento risponde in 0,05 s (prima 5,0 s e `409`). Test: `tests/agent_responsive.sh`.
 - [x] Test end-to-end dell'agente in `ctest`: coda con `--max-jobs 1`, cancel di job in coda e in esecuzione, riavvio con job in coda. Test: `tests/agent_e2e.sh`, che fallisce con il limite di slot ignorato.
 
+## Decisioni sulla macchina a stati (da `docs/Peacock-macchina-a-stati.md`)
+
+- [ ] P1: introdurre `ADMITTED` per la fase pre-queue, oggi scritta come `ACCEPTED`.
+- [ ] P2: approvare `NOT_CONFIRMED`, `START_FAIL` e `CORRUPT` come stati ufficiali, con le regole della sezione 2 della specifica.
+- [ ] P3: rinviare `STAGING` e `COLLECTING` al milestone dei file; non introdurre `CANCELLING`.
+- [ ] P4: tabella di mapping `exitcode` → esito di run (`SUCCEEDED`, `APP_FAILURE`, `INFRA_FAILURE`, ...). I valori li decide l'operatore.
+- [ ] P5: chiudere `CORRUPT` solo con dichiarazione dell'operatore.
+- [ ] P6: modulo `Transitions` con `transition(stato, evento)` usato da tutti i punti di scrittura, e test di tabella su ogni coppia. Prima del dispatcher.
+- [ ] P7: specifica della macchina a stati del dispatcher (sezione 6 della specifica), dopo l'approvazione di P1–P6.
+
 ## Dipendenze da TK4CPP
 
-Submodule fissato a `2147923` (su `main` di TK4CPP, verificato). Il ramo `feature/process-peacock-integration`
+Submodule fissato a `b0393e2` (su `main` di TK4CPP, verificato il 13 dicembre 2026 con `git ls-tree`). Il ramo `feature/process-peacock-integration`
 non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cpp`, `src/wrapper/main.cpp` e `src/JobSpec.cpp`.
 
-- [x] Modulo `Process`: su `2147923` esistono `identity()`, `probe_identity()`, `resource_usage()`, `child_exited()` e `ExitStatus::killed_by_request` (verificato nei sorgenti; usato dal wrapper e dall'agente).
+- [x] Modulo `Process`: su `b0393e2` esistono `identity()`, `probe_identity()`, `resource_usage()`, `child_exited()` e `ExitStatus::killed_by_request` (verificato nei sorgenti; usato dal wrapper e dall'agente).
 - [x] Modulo `Process`: usato da `peacock_wrapper` e da `start_detached` dell'agente; verificati exit code, stdout e cancel marker con processi reali. Non verificati: job con molto output, processi con figli, Windows.
 - [x] Modulo `JWT`: `Signer`/`Verifier` asimmetrici (EdDSA), `Verifier::removeKey`, `RevocationList` per `jti` (in memoria: il centrale la ricarica dal DB). In TK4CPP `main` a `6304d81`. Il modulo usa i traits nlohmann-json e non include picojson: con picojson si aveva una violazione ODR che rompeva la firma dei token in un programma che usa anche `TK4CPP::JSON`.
 - [x] Modulo `Zip`: usa libzip (`find_package(libzip 1.11)` o vendored), non miniz. Il riferimento a miniz nelle note precedenti è errato.
@@ -57,7 +67,8 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 
 - [ ] Idempotenza sulla chiave `(agentId, seq)`.
 - [ ] Ack con gap detection.
-- [ ] Macchina a stati dei run e dei tentativi, come specifica separata prima del codice.
+- [x] Specifica della macchina a stati dei tentativi: `docs/Peacock-macchina-a-stati.md` (bozza, da approvare).
+- [ ] Specifica della macchina a stati dei run sul dispatcher, come specifica separata prima del codice.
 - [ ] Comando dell'operatore `DECLARED_DEAD` con attore e motivazione persistiti.
 - [ ] Timeout di silenzio (valore iniziale 2 ore, da calibrare).
 - [ ] Matching macchina/job su sistema operativo, risorse e tag amministratore.
@@ -133,7 +144,7 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 ## Documentazione e CI
 
 - [ ] Workflow CI con matrice GCC/Clang su Linux e Windows, e sanitizer come job separati.
-- [ ] README allineato a ogni merge: oggi descrive ancora la 0.1.0 e non l'agente attuale.
+- [x] README allineato allo stato del 13 dicembre 2026 (componenti, struttura, verifiche). Da ricontrollare a ogni merge.
 - [ ] CHANGELOG e tag di release.
 
 ## Identità e revoca (in `main`, da `18cfbfb`)
