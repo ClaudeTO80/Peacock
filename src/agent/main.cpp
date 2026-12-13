@@ -41,6 +41,7 @@
 #include <expected>
 #include <fstream>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <map>
@@ -460,6 +461,66 @@ void runLaunches(peacock::RunRegistry& registry, const std::filesystem::path& wr
     }
 }
 
+/// File in an attempt directory that holds the last state written to the event log.
+constexpr const char* kLoggedStateFile = "logged_state";
+
+/**
+ * @brief Logs a state transition: records the state in the attempt directory, then appends the event.
+ * @details The record is written first. If the agent stops in between, the next start finds a record that
+ *          differs from the state file and logs the state again (see ensureLoggedStates()).
+ * @return Nothing, or the reason the transition could not be logged.
+ */
+std::expected<void, std::string> logTransition(const std::filesystem::path& attemptDir, std::string_view attemptId,
+                                               std::string_view state, std::optional<peacock::EventLog>& eventLog,
+                                               std::mutex& eventsMutex) {
+    if (auto written = peacock::writeFileAtomic(attemptDir / kLoggedStateFile, state); !written) {
+        return std::unexpected("cannot record logged state: " + written.error());
+    }
+    const std::string payload = peacock::eventPayload(attemptId, state, epochMilliseconds());
+    std::lock_guard<std::mutex> lock(eventsMutex);
+    const auto appended = eventLog->append(payload);
+    if (!appended) {
+        return std::unexpected("event not logged: " + appended.error().message);
+    }
+    return {};
+}
+
+/**
+ * @brief Makes sure the event log ends with the state each attempt holds.
+ * @details A stop between the event record and the state write leaves a record that the state file does
+ *          not confirm, or a state with no event. Both are repaired here by logging the state the attempt
+ *          holds now. An attempt with no record predates event delivery: its state is adopted, not sent.
+ *          Caller holds g_queueMutex.
+ */
+void ensureLoggedStates(peacock::RunRegistry& registry, std::optional<peacock::EventLog>& eventLog,
+                        std::mutex& eventsMutex) {
+    const auto runs = registry.list();
+    if (!runs) {
+        std::fprintf(stderr, "event log check: %s\n", runs.error().message.c_str());
+        return;
+    }
+    for (const auto& run : *runs) {
+        if (run.state == "STARTING" || run.state == "ORPHANED_START") {
+            continue;  // no state yet: nothing to log
+        }
+        const std::filesystem::path attemptDir = registry.root() / run.attemptId;
+        std::ifstream in(attemptDir / kLoggedStateFile, std::ios::binary);
+        if (!in) {
+            (void)peacock::writeFileAtomic(attemptDir / kLoggedStateFile, run.state);
+            continue;
+        }
+        const std::string logged((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (logged == run.state) {
+            continue;
+        }
+        if (auto repaired = logTransition(attemptDir, run.attemptId, run.state, eventLog, eventsMutex); !repaired) {
+            std::fprintf(stderr, "event log check: %s for %s: %s\n", run.state.c_str(), run.attemptId.c_str(),
+                         repaired.error().c_str());
+            std::fflush(stderr);
+        }
+    }
+}
+
 /**
  * @brief Returns the agent state reported by `/health`.
  * @return `DRAINING` after a shutdown request, `UP` otherwise.
@@ -542,16 +603,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         eventLog.emplace(std::move(*opened));
-        registry.setStateObserver([&eventLog, &eventsMutex](std::string_view attemptId,
-                                                             std::string_view state)
+        registry.setStateObserver([&registry, &eventLog, &eventsMutex](std::string_view attemptId,
+                                                                       std::string_view state)
                                       -> std::expected<void, std::string> {
-            const std::string payload = peacock::eventPayload(attemptId, state, epochMilliseconds());
-            std::lock_guard<std::mutex> lock(eventsMutex);
-            const auto appended = eventLog->append(payload);
-            if (!appended) {
-                return std::unexpected("event not logged: " + appended.error().message);
-            }
-            return {};
+            return logTransition(registry.root() / std::string(attemptId), attemptId, state, eventLog, eventsMutex);
         });
     }
 
@@ -565,6 +620,10 @@ int main(int argc, char** argv) {
     }
     std::printf("reconciled %zu attempt(s), %zu updated\n", reconciled->examined,
                 reconciled->updated);
+    if (deliverEvents) {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        ensureLoggedStates(registry, eventLog, eventsMutex);
+    }
     // Cancels a job that is accepted or running. The marker is picked up by the wrapper, which stops
     // the job and records KILLED_BY_REQUEST. A job still starting is stopped as soon as it runs.
     server.Post(R"(/runs/([^/]+)/cancel)", [&](const httplib::Request& req, httplib::Response& res) {
@@ -733,8 +792,39 @@ int main(int argc, char** argv) {
         settings.endpoint.certPath = options.centralCertPath;
         settings.endpoint.keyPath = options.centralKeyPath;
         settings.agentId = options.agentId;
-        sender = std::thread([&eventLog, &eventsMutex, &senderStop, settings] {
-            peacock::EventSender(*eventLog, eventsMutex, settings).run(senderStop);
+        settings.epochFile = options.eventsFile + ".epoch";
+        // Taken from the state files under the queue lock, so no transition is half applied; the base is the
+        // last event logged, and every state change happens under that same lock.
+        peacock::SnapshotProvider snapshot = [&registry, &eventLog, &eventsMutex]()
+            -> std::expected<peacock::Snapshot, std::string> {
+            std::lock_guard<std::mutex> queue(g_queueMutex);
+            const auto runs = registry.list();
+            if (!runs) {
+                return std::unexpected(runs.error().message);
+            }
+            peacock::Snapshot taken;
+            {
+                std::lock_guard<std::mutex> lock(eventsMutex);
+                taken.baseSeq = eventLog->lastSeq();
+            }
+            taken.statesJson = "[";
+            bool first = true;
+            for (const auto& run : *runs) {
+                if (run.state == "STARTING" || run.state == "ORPHANED_START") {
+                    continue;
+                }
+                if (!first) {
+                    taken.statesJson += ',';
+                }
+                first = false;
+                taken.statesJson += R"({"attemptId":")" + jsonEscape(run.attemptId) + R"(","state":")" +
+                                    jsonEscape(run.state) + R"("})";
+            }
+            taken.statesJson += "]";
+            return taken;
+        };
+        sender = std::thread([&eventLog, &eventsMutex, &senderStop, settings, snapshot] {
+            peacock::EventSender(*eventLog, eventsMutex, settings, snapshot).run(senderStop);
         });
     }
 
@@ -745,7 +835,7 @@ int main(int argc, char** argv) {
     // files, then chooses the queued jobs that fit. It holds g_queueMutex only for the recomputation
     // and the choice, so admission and cancel never see a half-updated queue. The launches run after
     // the lock is released, because each one can take up to the launch timeout.
-    std::thread monitor([&registry, &options, &wrapperPath] {
+    std::thread monitor([&registry, &options, &wrapperPath, &eventLog, &eventsMutex, deliverEvents] {
         while (!g_monitorStop.load()) {
             std::vector<PendingLaunch> pending;
             {
@@ -756,6 +846,9 @@ int main(int argc, char** argv) {
                 } else if (report->updated > 0) {
                     std::printf("state monitor: %zu attempt(s) updated\n", report->updated);
                     std::fflush(stdout);
+                }
+                if (deliverEvents) {
+                    ensureLoggedStates(registry, eventLog, eventsMutex);
                 }
                 pending = planDispatch(registry, options);
             }

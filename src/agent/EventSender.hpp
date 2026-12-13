@@ -5,6 +5,10 @@
  * One thread reads the event log from the last acknowledged sequence number, posts the pending events in
  * order, and acknowledges what the dispatcher has stored. A failed delivery is retried with exponential
  * backoff and jitter, and the events stay in the log until they are acknowledged.
+ *
+ * Every answer of the dispatcher names its database (the epoch). If the epoch is not the one this agent
+ * knows, the dispatcher has lost the stream: the agent sends a snapshot of the current states instead of its
+ * log, and the snapshot acknowledges every event it covers.
  */
 #ifndef PEACOCK_AGENT_EVENT_SENDER_HPP
 #define PEACOCK_AGENT_EVENT_SENDER_HPP
@@ -17,6 +21,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -25,13 +31,27 @@
 namespace peacock {
 
 /**
+ * @brief The states of every attempt, as seen when the snapshot was taken.
+ */
+struct Snapshot {
+    std::uint64_t baseSeq = 0;  ///< Highest event sequence number reflected in the states.
+    std::string statesJson;     ///< JSON array of `{"attemptId": ..., "state": ...}`.
+};
+
+/**
+ * @brief Produces a consistent snapshot; called by the sender thread, which holds no lock.
+ */
+using SnapshotProvider = std::function<std::expected<Snapshot, std::string>()>;
+
+/**
  * @brief Where the dispatcher listens and how this agent identifies itself to it.
  */
 struct CentralSettings {
-    AgentEndpoint endpoint;                                   ///< Dispatcher address and certificates.
-    std::string agentId;                                      ///< Identifier of this agent in the dispatcher.
-    std::size_t batchSize = 100;                              ///< Maximum events per request.
-    std::chrono::milliseconds idleInterval{500};              ///< Wait between checks when nothing is pending.
+    AgentEndpoint endpoint;                       ///< Dispatcher address and certificates.
+    std::string agentId;                          ///< Identifier of this agent in the dispatcher.
+    std::filesystem::path epochFile;              ///< Where the epoch of the dispatcher's database is kept.
+    std::size_t batchSize = 100;                  ///< Maximum events per request.
+    std::chrono::milliseconds idleInterval{500};  ///< Wait between checks when nothing is pending.
 };
 
 /**
@@ -50,12 +70,13 @@ std::string eventPayload(std::string_view attemptId, std::string_view state, std
 class EventSender {
 public:
     /**
-     * @brief Builds a sender for @p log.
+     * @brief Builds a sender for @p log. The epoch known from an earlier run is read from settings.epochFile.
      * @param log Event log to deliver; must outlive the sender.
      * @param logMutex Mutex that guards @p log.
      * @param settings Dispatcher and identity.
+     * @param snapshot Produces the snapshot used when the dispatcher has lost the stream.
      */
-    EventSender(EventLog& log, std::mutex& logMutex, CentralSettings settings);
+    EventSender(EventLog& log, std::mutex& logMutex, CentralSettings settings, SnapshotProvider snapshot);
 
     /**
      * @brief Delivers events until @p stop becomes true.
@@ -64,10 +85,31 @@ public:
     void run(const std::atomic<bool>& stop);
 
 private:
+    /// Fields of a dispatcher answer.
+    struct Reply {
+        std::uint64_t ackedSeq = 0;  ///< Highest sequence number the dispatcher has stored.
+        std::string epoch;           ///< Identifier of the dispatcher's database.
+    };
+
     /**
-     * @brief Posts one batch and returns the sequence number the dispatcher has stored up to.
+     * @brief Posts a JSON body to `/events` and parses the answer.
      */
-    std::expected<std::uint64_t, std::string> sendBatch(const std::vector<EventRecord>& batch) const;
+    std::expected<Reply, std::string> post(const std::string& body) const;
+
+    /**
+     * @brief Sends the snapshot and acknowledges the events it covers.
+     */
+    std::expected<void, std::string> resynchronise();
+
+    /**
+     * @brief Acknowledges events up to @p seq under the log mutex, reporting a failure on stderr.
+     */
+    void acknowledge(std::uint64_t seq);
+
+    /**
+     * @brief Remembers the dispatcher's epoch in memory and on disk.
+     */
+    void rememberEpoch(const std::string& epoch);
 
     /**
      * @brief Sleeps for @p duration, returning early when @p stop is set.
@@ -77,6 +119,8 @@ private:
     EventLog& log_;
     std::mutex& logMutex_;
     CentralSettings settings_;
+    SnapshotProvider snapshot_;
+    std::string knownEpoch_;  ///< Epoch of the dispatcher's database this agent last synchronised with.
 };
 
 }  // namespace peacock

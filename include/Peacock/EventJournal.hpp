@@ -39,7 +39,8 @@ enum class JournalOutcome {
  * @brief File-backed, append-only journal of accepted events for one agent.
  *
  * On disk each record is one line `<seq>TAB<payload>LF`, the same layout as EventLog, with the payload
- * stored verbatim. A last line without its line feed is an interrupted write: it was never acknowledged,
+ * stored verbatim. A journal that starts after a snapshot begins with the line `#base B`: the first record
+ * then has sequence number B + 1. A last line without its line feed is an interrupted write: it was never acknowledged,
  * so open() discards it and the agent sends the event again.
  *
  * @note Not thread-safe. The dispatcher serialises the calls for each journal.
@@ -60,6 +61,15 @@ public:
      * @return The outcome, or an error if the payload is not one line or the file cannot be written.
      */
     std::expected<JournalOutcome, EventLogError> accept(std::uint64_t seq, const std::string& payload);
+
+    /**
+     * @brief Discards the stored events and starts the journal after @p base.
+     * @details Used when the dispatcher receives a snapshot of the agent: the snapshot covers every event up
+     *          to @p base, so the journal restarts at base + 1. The file is replaced atomically.
+     * @param base Last sequence number covered by the snapshot.
+     * @return Nothing, or an I/O error; on error the journal keeps its previous state.
+     */
+    std::expected<void, EventLogError> rebase(std::uint64_t base);
 
     /**
      * @brief Highest sequence number stored so far, which is the acknowledgement to send.

@@ -4,11 +4,15 @@
  */
 #include "EventSender.hpp"
 
+#include "Peacock/AtomicFile.hpp"
+
 #include <TK4CPP/JSON/Json.h>
 #include <TK4CPP/JSON/Value.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <thread>
 #include <utility>
@@ -64,51 +68,89 @@ std::string eventPayload(std::string_view attemptId, std::string_view state, std
            std::to_string(atMs) + "}";
 }
 
-EventSender::EventSender(EventLog& log, std::mutex& logMutex, CentralSettings settings)
-    : log_(log), logMutex_(logMutex), settings_(std::move(settings)) {}
+EventSender::EventSender(EventLog& log, std::mutex& logMutex, CentralSettings settings, SnapshotProvider snapshot)
+    : log_(log), logMutex_(logMutex), settings_(std::move(settings)), snapshot_(std::move(snapshot)) {
+    std::error_code ec;
+    if (std::filesystem::exists(settings_.epochFile, ec)) {
+        std::ifstream in(settings_.epochFile, std::ios::binary);
+        knownEpoch_.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+}
 
 void EventSender::pause(std::chrono::milliseconds duration, const std::atomic<bool>& stop) {
-    for (auto waited = std::chrono::milliseconds(0); waited < duration && !stop.load(); waited += std::chrono::milliseconds(50)) {
+    for (auto waited = std::chrono::milliseconds(0); waited < duration && !stop.load();
+         waited += std::chrono::milliseconds(50)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }
 
-std::expected<std::uint64_t, std::string> EventSender::sendBatch(const std::vector<EventRecord>& batch) const {
-    // The payloads are JSON objects written by eventPayload(), so they are embedded as they are.
-    std::string body = R"({"agentId":)" + quote(settings_.agentId) + R"(,"events":[)";
-    for (std::size_t i = 0; i < batch.size(); ++i) {
-        if (i > 0) {
-            body += ',';
-        }
-        body += R"({"seq":)" + std::to_string(batch[i].seq) + R"(,"event":)" + batch[i].payload + "}";
-    }
-    body += "]}";
-
+std::expected<EventSender::Reply, std::string> EventSender::post(const std::string& body) const {
     const AgentClient client(settings_.endpoint);
-    const auto reply = client.post("/events", body);
-    if (!reply) {
-        return std::unexpected(reply.error().message);
+    const auto answer = client.post("/events", body);
+    if (!answer) {
+        return std::unexpected(answer.error().message);
     }
-    if (reply->status != 200) {
-        return std::unexpected("dispatcher answered " + std::to_string(reply->status));
+    if (answer->status != 200) {
+        return std::unexpected("dispatcher answered " + std::to_string(answer->status));
     }
-    const auto root = TK4CPP::JSON::parse(reply->body);
+    const auto root = TK4CPP::JSON::parse(answer->body);
     if (!root) {
         return std::unexpected("dispatcher answer is not JSON");
     }
     const auto object = root->asObject();
     if (!object) {
-        return std::unexpected("dispatcher answer is not an object");
+        return std::unexpected("dispatcher answer is not a JSON object");
     }
-    const auto it = object->get().find("ackedSeq");
-    if (it == object->get().end()) {
-        return std::unexpected("dispatcher answer has no ackedSeq");
+    const auto& members = object->get();
+    const auto acked = members.find("ackedSeq");
+    const auto epoch = members.find("epoch");
+    if (acked == members.end() || epoch == members.end()) {
+        return std::unexpected("dispatcher answer lacks ackedSeq or epoch");
     }
-    const auto acked = it->second.asInt64();
-    if (!acked || *acked < 0) {
-        return std::unexpected("dispatcher answer has a bad ackedSeq");
+    const auto ackedValue = acked->second.asInt64();
+    const auto epochValue = epoch->second.asString();
+    if (!ackedValue || *ackedValue < 0 || !epochValue || epochValue->empty()) {
+        return std::unexpected("dispatcher answer has a bad ackedSeq or epoch");
     }
-    return static_cast<std::uint64_t>(*acked);
+    return Reply{static_cast<std::uint64_t>(*ackedValue), *epochValue};
+}
+
+void EventSender::acknowledge(std::uint64_t seq) {
+    std::lock_guard<std::mutex> lock(logMutex_);
+    if (const auto done = log_.ack(seq); !done) {
+        std::fprintf(stderr, "event sender: cannot acknowledge %llu: %s\n",
+                     static_cast<unsigned long long>(seq), done.error().message.c_str());
+        std::fflush(stderr);
+    }
+}
+
+void EventSender::rememberEpoch(const std::string& epoch) {
+    knownEpoch_ = epoch;
+    if (auto written = writeFileAtomic(settings_.epochFile, epoch); !written) {
+        // Without the file the next start cannot tell this stream is known; it then resynchronises, which is safe.
+        std::fprintf(stderr, "event sender: cannot remember dispatcher epoch: %s\n", written.error().c_str());
+        std::fflush(stderr);
+    }
+}
+
+std::expected<void, std::string> EventSender::resynchronise() {
+    const auto snapshot = snapshot_();
+    if (!snapshot) {
+        return std::unexpected("cannot take snapshot: " + snapshot.error());
+    }
+    const std::string body = R"({"agentId":)" + quote(settings_.agentId) + R"(,"snapshot":{"baseSeq":)" +
+                             std::to_string(snapshot->baseSeq) + R"(,"states":)" + snapshot->statesJson + "}}";
+    const auto reply = post(body);
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    if (reply->ackedSeq != snapshot->baseSeq) {
+        return std::unexpected("dispatcher stored base " + std::to_string(reply->ackedSeq) + " instead of " +
+                               std::to_string(snapshot->baseSeq));
+    }
+    rememberEpoch(reply->epoch);
+    acknowledge(snapshot->baseSeq);
+    return {};
 }
 
 void EventSender::run(const std::atomic<bool>& stop) {
@@ -128,25 +170,52 @@ void EventSender::run(const std::atomic<bool>& stop) {
             continue;
         }
 
-        const auto acked = sendBatch(batch);
-        // An acknowledgement that does not move forward is a failure: resending at once would spin.
-        if (!acked || *acked <= ackedBefore) {
-            const std::string reason = acked ? "no progress, acknowledged " + std::to_string(*acked)
-                                             : acked.error();
+        // The batch is embedded as it is: each payload is a JSON object written by eventPayload().
+        std::string body = R"({"agentId":)" + quote(settings_.agentId) + R"(,"events":[)";
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            if (i > 0) {
+                body += ',';
+            }
+            body += R"({"seq":)" + std::to_string(batch[i].seq) + R"(,"event":)" + batch[i].payload + "}";
+        }
+        body += "]}";
+
+        const auto reply = post(body);
+        const auto fail = [&](const std::string& reason) {
             std::fprintf(stderr, "event sender: delivery to dispatcher failed (%s); retrying\n", reason.c_str());
             std::fflush(stderr);
             backoff = nextBackoff(backoff);
             pause(backoff, stop);
+        };
+        if (!reply) {
+            fail(reply.error());
+            continue;
+        }
+
+        // The dispatcher's database is not the one this agent synchronised with: it has lost this stream,
+        // so the log cannot be replayed. A fresh agent with nothing acknowledged yet simply starts one.
+        const bool unknownStream = knownEpoch_.empty() ? ackedBefore > 0 : reply->epoch != knownEpoch_;
+        if (unknownStream) {
+            std::fprintf(stderr, "event sender: dispatcher has no record of this agent's events; sending a snapshot\n");
+            std::fflush(stderr);
+            if (const auto synced = resynchronise(); !synced) {
+                fail(synced.error());
+                continue;
+            }
+            backoff = std::chrono::milliseconds(0);
+            continue;
+        }
+        if (knownEpoch_.empty()) {
+            rememberEpoch(reply->epoch);
+        }
+
+        // An acknowledgement that does not move forward is a failure: resending at once would spin.
+        if (reply->ackedSeq <= ackedBefore) {
+            fail("no progress, acknowledged " + std::to_string(reply->ackedSeq));
             continue;
         }
         backoff = std::chrono::milliseconds(0);
-
-        std::lock_guard<std::mutex> lock(logMutex_);
-        if (const auto done = log_.ack(*acked); !done) {
-            std::fprintf(stderr, "event sender: cannot acknowledge %llu: %s\n",
-                         static_cast<unsigned long long>(*acked), done.error().message.c_str());
-            std::fflush(stderr);
-        }
+        acknowledge(reply->ackedSeq);
     }
 }
 

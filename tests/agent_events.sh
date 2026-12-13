@@ -157,10 +157,19 @@ wait_delivered() {
     return 1
 }
 
-# The journal holds sequence numbers 1, 2, 3, ... with no repetition and no gap.
+# The journal holds consecutive sequence numbers with no repetition and no gap. A journal that starts
+# after a snapshot begins with `#base B`, and its first record is B + 1.
 journal_is_exact() {
     [ -f "$JOURNAL" ] || return 1
-    awk -F'\t' '{ if ($1 != NR) bad = 1 } END { exit bad + 0 }' "$JOURNAL"
+    awk -F'\t' 'BEGIN { expected = 1 }
+                 /^#base / { expected = substr($0, 7) + 1; next }
+                 { if ($1 != expected) bad = 1; expected++ }
+                 END { exit bad + 0 }' "$JOURNAL"
+}
+
+# Number of records of a run in the journal with the given state.
+journal_count() {
+    grep "\"attemptId\":\"$1\"" "$JOURNAL" 2>/dev/null | grep -c "\"state\":\"$2\"" || true
 }
 
 # 1. Normal delivery.
@@ -208,10 +217,74 @@ wait_journal run-3 TERMINATED 100 || fail "receiver never got TERMINATED for run
 wait_delivered 100 || fail "events were not acknowledged after the agent restart, $(agent_pending) pending"
 journal_is_exact || fail "after the crash the journal has a duplicate or a gap"
 
-# Every run that was started has its last state at the receiver.
+# Every run that was started so far has its last state at the receiver.
 for run in run-1 run-2 run-3; do
     journal_has "$run" TERMINATED || fail "receiver has no TERMINATED for $run"
 done
+
+# 4. A record the state file does not confirm is logged again at the next start, so the receiver ends with
+#    the state the agent holds. run-1 is tampered with: its logged state is set to RUNNING while the attempt
+#    is TERMINATED. The agent must send TERMINATED once more and rewrite the record.
+kill -KILL "$AGENT_PID" 2>/dev/null
+wait "$AGENT_PID" 2>/dev/null
+AGENT_PID=""
+before=$(journal_count run-1 TERMINATED)
+echo RUNNING > "$TMP/runs/run-1/logged_state"
+start_agent || exit 1
+for _ in $(seq 1 100); do
+    [ "$(journal_count run-1 TERMINATED)" -gt "$before" ] && break
+    sleep 0.2
+done
+[ "$(journal_count run-1 TERMINATED)" -gt "$before" ] \
+    || fail "the repaired state of run-1 did not reach the receiver"
+[ "$(cat "$TMP/runs/run-1/logged_state")" = "TERMINATED" ] || fail "logged state of run-1 was not rewritten"
+wait_delivered 50 || fail "events not acknowledged after the repair, $(agent_pending) pending"
+journal_is_exact || fail "after the repair the journal has a duplicate or a gap"
+
+# An attempt with no logged state predates event delivery: its state is adopted and nothing is sent.
+kill -KILL "$AGENT_PID" 2>/dev/null
+wait "$AGENT_PID" 2>/dev/null
+AGENT_PID=""
+lines_before=$(wc -l < "$JOURNAL")
+rm -f "$TMP/runs/run-2/logged_state"
+start_agent || exit 1
+sleep 1
+[ "$(cat "$TMP/runs/run-2/logged_state" 2>/dev/null)" = "TERMINATED" ] || fail "run-2 state was not adopted"
+[ "$(wc -l < "$JOURNAL")" -eq "$lines_before" ] || fail "an adopted state was sent to the receiver"
+
+# 5. The receiver loses its database while the agent holds events it has not acknowledged. The new database
+#    has a new epoch, so the agent sends a snapshot of the states instead of its log.
+stop_central
+code=$(api_start run-5)
+[ "$code" = "202" ] || fail "start run-5 returned $code, expected 202"
+for _ in $(seq 1 100); do
+    [ "$(cat "$TMP/runs/run-5/state" 2>/dev/null)" = "TERMINATED" ] && break
+    sleep 0.2
+done
+[ "$(cat "$TMP/runs/run-5/state" 2>/dev/null)" = "TERMINATED" ] || fail "run-5 did not finish while the receiver was down"
+[ "$(agent_pending)" -gt 0 ] 2>/dev/null || fail "no event is pending while the receiver is down"
+old_epoch=$(cat "$TMP/journal/epoch")
+rm -rf "$TMP/journal"
+mkdir -p "$TMP/journal"
+start_central 0 || exit 1
+new_epoch=$(cat "$TMP/journal/epoch")
+[ "$old_epoch" != "$new_epoch" ] || fail "a lost database kept its epoch"
+wait_delivered 100 || fail "pending events were not acknowledged after the snapshot, $(agent_pending) pending"
+grep -q "sending a snapshot" "$TMP/agent.log" || fail "the agent did not send a snapshot after the loss"
+[ "$(cat "$EVENTS.epoch")" = "$new_epoch" ] || fail "the agent did not remember the new epoch"
+SNAPSHOT="$TMP/journal/node-a.snapshot"
+[ -f "$SNAPSHOT" ] || fail "the receiver kept no snapshot"
+grep -q '"attemptId":"run-5","state":"TERMINATED"' "$SNAPSHOT" \
+    || fail "the snapshot does not hold run-5 TERMINATED: $(cat "$SNAPSHOT" 2>/dev/null)"
+grep -q '^#base ' "$JOURNAL" || fail "the journal does not start after the snapshot"
+journal_is_exact || fail "after the snapshot the journal has a duplicate or a gap"
+
+# Events after the snapshot continue the stream from the snapshot base.
+code=$(api_start run-6)
+[ "$code" = "202" ] || fail "start run-6 returned $code, expected 202"
+wait_journal run-6 TERMINATED 100 || fail "receiver never got TERMINATED for run-6 after the snapshot"
+wait_delivered 50 || fail "run-6 events were not acknowledged, $(agent_pending) pending"
+journal_is_exact || fail "after the snapshot the journal has a duplicate or a gap"
 
 if [ "$failures" -ne 0 ]; then
     echo "agent_events: $failures check(s) failed; logs in $TMP" >&2

@@ -4,6 +4,8 @@
  */
 #include "Peacock/EventJournal.hpp"
 
+#include "Peacock/AtomicFile.hpp"
+
 #include <charconv>
 #include <cstdio>
 #include <fstream>
@@ -31,6 +33,8 @@ std::expected<std::uint64_t, EventLogError> parseSeq(std::string_view text) {
     }
     return value;
 }
+
+constexpr std::string_view kBasePrefix = "#base ";
 
 }  // namespace
 
@@ -76,6 +80,15 @@ std::expected<EventJournal, EventLogError> EventJournal::open(const std::filesys
     }
 
     std::string_view rest(content.data(), keep);
+    if (rest.starts_with(kBasePrefix)) {
+        const std::size_t eol = rest.find('\n');
+        auto base = parseSeq(rest.substr(kBasePrefix.size(), eol - kBasePrefix.size()));
+        if (!base) {
+            return std::unexpected(base.error());
+        }
+        watermark = *base;
+        rest.remove_prefix(eol + 1);
+    }
     while (!rest.empty()) {
         const std::size_t eol = rest.find('\n');
         const std::string_view line = rest.substr(0, eol);
@@ -121,6 +134,15 @@ std::expected<JournalOutcome, EventLogError> EventJournal::accept(std::uint64_t 
     }
     watermark_ = seq;
     return JournalOutcome::Accepted;
+}
+
+std::expected<void, EventLogError> EventJournal::rebase(std::uint64_t base) {
+    const std::string content = std::string(kBasePrefix) + std::to_string(base) + "\n";
+    if (auto written = writeFileAtomic(path_, content); !written) {
+        return std::unexpected(EventLogError{EventLogErrorCode::IoError, written.error()});
+    }
+    watermark_ = base;
+    return {};
 }
 
 std::uint64_t EventJournal::watermark() const noexcept {

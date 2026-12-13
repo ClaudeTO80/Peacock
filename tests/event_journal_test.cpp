@@ -118,6 +118,32 @@ void testNonContiguousFileIsCorrupt() {
     CHECK(!journal.has_value() && journal.error().code == peacock::EventLogErrorCode::CorruptRecord);
 }
 
+void testRebaseStartsAfterBase() {
+    const auto path = freshPath("rebase.journal");
+    auto journal = peacock::EventJournal::open(path);
+    CHECK(journal.has_value());
+    (void)journal->accept(1, "{}");
+    (void)journal->accept(2, "{}");
+
+    // A snapshot covering events up to 10 replaces the journal: the next event must be 11.
+    auto rebased = journal->rebase(10);
+    CHECK(rebased.has_value());
+    CHECK(journal->watermark() == 10);
+    CHECK(readAll(path) == "#base 10\n");
+    auto gap = journal->accept(12, "{}");
+    CHECK(gap.has_value() && *gap == peacock::JournalOutcome::Gap);
+    auto next = journal->accept(11, "{\"n\":11}");
+    CHECK(next.has_value() && *next == peacock::JournalOutcome::Accepted);
+    CHECK(readAll(path) == "#base 10\n11\t{\"n\":11}\n");
+
+    // The base survives a restart, and an old duplicate is still recognised.
+    auto reopened = peacock::EventJournal::open(path);
+    CHECK(reopened.has_value());
+    CHECK(reopened->watermark() == 11);
+    auto dup = reopened->accept(11, "{}");
+    CHECK(dup.has_value() && *dup == peacock::JournalOutcome::Duplicate);
+}
+
 void testAgentIdRules() {
     CHECK(peacock::isValidAgentId("node-01_A"));
     CHECK(!peacock::isValidAgentId(""));
@@ -135,6 +161,7 @@ int main() {
     testReopenKeepsWatermark();
     testInterruptedLastRecordIsDiscarded();
     testNonContiguousFileIsCorrupt();
+    testRebaseStartsAfterBase();
     testAgentIdRules();
     std::printf("event_journal: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

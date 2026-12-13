@@ -2,23 +2,30 @@
  * @file main.cpp
  * @brief Receiving end of the agent event stream: stores each agent's events once and acknowledges them.
  *
- * Serves `POST /events` and `GET /health` over mutual TLS. The request carries the agent identifier and
- * a list of `{"seq": N, "event": {...}}` items in sequence order. Each item is stored in the journal of
- * that agent (see EventJournal): a repeated item is ignored, and an item that skips a sequence number
- * stops the batch. The answer is `{"ackedSeq": W, "gap": false}`, where W is the highest sequence number
- * stored for the agent, so the agent knows what it may drop from its log.
+ * Serves `POST /events` and `GET /health` over mutual TLS.
+ *
+ * `POST /events` carries either a batch, `{"agentId": ..., "events": [{"seq": N, "event": {...}}, ...]}`, or a
+ * snapshot, `{"agentId": ..., "snapshot": {"baseSeq": B, "states": [{"attemptId": ..., "state": ...}, ...]}}`.
+ * A batch is stored in the journal of that agent (see EventJournal): a repeated item is ignored, and an item
+ * that skips a sequence number stops the batch. A snapshot replaces the journal with one that starts after B
+ * and keeps the states in `<agentId>.snapshot`; the agent sends one when the receiver has lost its database.
+ *
+ * Every answer has the form `{"ackedSeq": W, "gap": G, "epoch": E}`. W is the highest sequence number stored
+ * for the agent, so the agent knows what it may drop from its log. E identifies this receiver's database: it
+ * is created when the journal directory is first used, kept in `epoch`, and changes when the database is lost.
  *
  * Usage: `peacock_central PORT --cert CERT.pem --key KEY.pem --client-ca CA.pem [--journal-dir DIR]
  *         [--drop-replies N]`
  *
- * `--drop-replies N` is a test hook: the first N batches are stored, but their answer is replaced by
- * `503`, which makes the agent send them again. Without it the flag is not used.
+ * `--drop-replies N` is a test hook: the first N requests are stored, but their answer is replaced by `503`,
+ * which makes the agent send them again.
  *
  * Exit status: 0 on normal shutdown, 2 on invalid arguments or unusable TLS files, 1 if the port cannot be
- * bound or the journal directory cannot be created.
+ * bound or the journal directory cannot be used.
  */
 #include <httplib.h>
 
+#include "Peacock/AtomicFile.hpp"
 #include "Peacock/EventJournal.hpp"
 
 #include <TK4CPP/JSON/Json.h>
@@ -26,14 +33,17 @@
 
 #include <atomic>
 #include <chrono>
-#include <expected>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
@@ -58,12 +68,12 @@ void onShutdownSignal(int /*signal*/) {
  * @brief Command-line settings.
  */
 struct Options {
-    int port = kDefaultPort;                 ///< TCP port on 127.0.0.1.
-    std::string certPath;                    ///< PEM certificate; required.
-    std::string keyPath;                     ///< PEM private key; required.
-    std::string clientCaPath;                ///< PEM CA that signs the agents' certificates; required.
-    std::string journalDir = "peacock-journal";  ///< One journal file per agent.
-    long dropReplies = 0;                    ///< Test hook: answers to withhold after storing.
+    int port = kDefaultPort;                     ///< TCP port on 127.0.0.1.
+    std::string certPath;                        ///< PEM certificate; required.
+    std::string keyPath;                         ///< PEM private key; required.
+    std::string clientCaPath;                    ///< PEM CA that signs the agents' certificates; required.
+    std::string journalDir = "peacock-journal";  ///< Database: one journal and snapshot per agent, plus the epoch.
+    long dropReplies = 0;                        ///< Test hook: answers to withhold after storing.
 };
 
 /**
@@ -115,15 +125,112 @@ bool parseArgs(int argc, char** argv, Options& out) {
  * @brief One batch item, decoded from the request.
  */
 struct Item {
-    std::uint64_t seq = 0;   ///< Sequence number assigned by the agent.
-    std::string payload;     ///< Event object as one line of JSON.
+    std::uint64_t seq = 0;  ///< Sequence number assigned by the agent.
+    std::string payload;    ///< Event object as one line of JSON.
 };
 
 /**
- * @brief Decodes `{"agentId": ..., "events": [{"seq": N, "event": {...}}, ...]}`.
- * @return The agent identifier and the items, or a message describing the first problem.
+ * @brief A decoded request: a batch of events, or a snapshot.
  */
-std::expected<std::pair<std::string, std::vector<Item>>, std::string> parseBatch(const std::string& body) {
+struct Request {
+    std::string agentId;                 ///< Agent that sent the request.
+    bool snapshot = false;               ///< true for a snapshot, false for a batch.
+    std::vector<Item> items;             ///< Events of a batch.
+    std::uint64_t baseSeq = 0;           ///< Snapshot: last sequence number the snapshot covers.
+    std::string states;                  ///< Snapshot: the states, as a JSON array.
+};
+
+/**
+ * @brief Looks up a member of a JSON object.
+ * @return The member, or nullptr if it is absent.
+ */
+const TK4CPP::JSON::Value* member(const TK4CPP::JSON::Value::Object& object, const char* name) {
+    const auto it = object.find(name);
+    return it == object.end() ? nullptr : &it->second;
+}
+
+/**
+ * @brief Decodes a batch: `{"agentId": ..., "events": [{"seq": N, "event": {...}}, ...]}`.
+ */
+std::expected<Request, std::string> parseEvents(const TK4CPP::JSON::Value::Object& object, const std::string& agentId) {
+    const TK4CPP::JSON::Value* events = member(object, "events");
+    if (events == nullptr) {
+        return std::unexpected("events is missing");
+    }
+    const auto array = events->asArray();
+    if (!array) {
+        return std::unexpected("events must be an array");
+    }
+    Request request;
+    request.agentId = agentId;
+    for (const TK4CPP::JSON::Value& element : array->get()) {
+        const auto entry = element.asObject();
+        if (!entry) {
+            return std::unexpected("each event must be an object");
+        }
+        const TK4CPP::JSON::Value* seq = member(entry->get(), "seq");
+        const TK4CPP::JSON::Value* event = member(entry->get(), "event");
+        if (seq == nullptr || event == nullptr) {
+            return std::unexpected("each event needs seq and event");
+        }
+        const auto number = seq->asInt64();
+        if (!number || *number < 1) {
+            return std::unexpected("seq must be a positive integer");
+        }
+        if (!event->isObject()) {
+            return std::unexpected("event must be an object");
+        }
+        request.items.push_back(Item{static_cast<std::uint64_t>(*number), TK4CPP::JSON::serialize(*event)});
+    }
+    return request;
+}
+
+/**
+ * @brief Decodes a snapshot: `{"baseSeq": B, "states": [{"attemptId": ..., "state": ...}, ...]}`.
+ */
+std::expected<Request, std::string> parseSnapshot(const TK4CPP::JSON::Value::Object& object, const std::string& agentId) {
+    const TK4CPP::JSON::Value* snapshot = member(object, "snapshot");
+    if (snapshot == nullptr || !snapshot->isObject()) {
+        return std::unexpected("snapshot must be an object");
+    }
+    const auto body = snapshot->asObject();
+    const TK4CPP::JSON::Value* base = member(body->get(), "baseSeq");
+    const TK4CPP::JSON::Value* states = member(body->get(), "states");
+    if (base == nullptr || states == nullptr) {
+        return std::unexpected("snapshot needs baseSeq and states");
+    }
+    const auto number = base->asInt64();
+    if (!number || *number < 0) {
+        return std::unexpected("baseSeq must be a non-negative integer");
+    }
+    const auto list = states->asArray();
+    if (!list) {
+        return std::unexpected("states must be an array");
+    }
+    for (const TK4CPP::JSON::Value& element : list->get()) {
+        const auto entry = element.asObject();
+        if (!entry) {
+            return std::unexpected("each state must be an object");
+        }
+        const TK4CPP::JSON::Value* attempt = member(entry->get(), "attemptId");
+        const TK4CPP::JSON::Value* state = member(entry->get(), "state");
+        if (attempt == nullptr || state == nullptr || !attempt->isString() || !state->isString()) {
+            return std::unexpected("each state needs attemptId and state as strings");
+        }
+    }
+    Request request;
+    request.agentId = agentId;
+    request.snapshot = true;
+    request.baseSeq = static_cast<std::uint64_t>(*number);
+    request.states = TK4CPP::JSON::serialize(*states);
+    return request;
+}
+
+/**
+ * @brief Decodes a request body.
+ * @return The request, or a message describing the first problem.
+ */
+std::expected<Request, std::string> parseRequest(const std::string& body) {
     const auto root = TK4CPP::JSON::parse(body);
     if (!root) {
         return std::unexpected("body is not valid JSON");
@@ -132,63 +239,69 @@ std::expected<std::pair<std::string, std::vector<Item>>, std::string> parseBatch
     if (!object) {
         return std::unexpected("body must be a JSON object");
     }
-    const auto& members = object->get();
-
-    const auto agent = members.find("agentId");
-    if (agent == members.end()) {
+    const TK4CPP::JSON::Value* agent = member(object->get(), "agentId");
+    if (agent == nullptr) {
         return std::unexpected("agentId is missing");
     }
-    const auto agentId = agent->second.asString();
+    const auto agentId = agent->asString();
     if (!agentId || !peacock::isValidAgentId(*agentId)) {
         return std::unexpected("agentId must be 1 to 64 characters from [A-Za-z0-9_-]");
     }
-
-    const auto events = members.find("events");
-    if (events == members.end()) {
-        return std::unexpected("events is missing");
+    if (member(object->get(), "snapshot") != nullptr) {
+        return parseSnapshot(object->get(), *agentId);
     }
-    const auto array = events->second.asArray();
-    if (!array) {
-        return std::unexpected("events must be an array");
-    }
-
-    std::vector<Item> items;
-    for (const TK4CPP::JSON::Value& element : array->get()) {
-        const auto entry = element.asObject();
-        if (!entry) {
-            return std::unexpected("each event must be an object");
-        }
-        const auto seqIt = entry->get().find("seq");
-        const auto eventIt = entry->get().find("event");
-        if (seqIt == entry->get().end() || eventIt == entry->get().end()) {
-            return std::unexpected("each event needs seq and event");
-        }
-        const auto seq = seqIt->second.asInt64();
-        if (!seq || *seq < 1) {
-            return std::unexpected("seq must be a positive integer");
-        }
-        if (!eventIt->second.isObject()) {
-            return std::unexpected("event must be an object");
-        }
-        items.push_back(Item{static_cast<std::uint64_t>(*seq), TK4CPP::JSON::serialize(eventIt->second)});
-    }
-    return std::make_pair(*agentId, std::move(items));
+    return parseEvents(object->get(), *agentId);
 }
 
 /**
- * @brief Journals of all agents, opened on first use.
+ * @brief Result of storing a request.
+ */
+struct Stored {
+    std::uint64_t watermark = 0;  ///< Highest sequence number stored for the agent.
+    bool gap = false;             ///< A batch stopped at a sequence number that skipped some.
+};
+
+/**
+ * @brief Journals of all agents, opened on first use, and their snapshots.
  */
 class Journals {
 public:
     explicit Journals(std::filesystem::path dir) : dir_(std::move(dir)) {}
 
     /**
-     * @brief Stores a batch for one agent, stopping at the first gap.
-     * @return The stored watermark and whether a gap stopped the batch, or an error message.
+     * @brief Stores a request. Every access is serialised, so journals are never written concurrently.
      */
-    std::expected<std::pair<std::uint64_t, bool>, std::string> store(const std::string& agentId,
-                                                                    const std::vector<Item>& items) {
+    std::expected<Stored, std::string> store(const Request& request) {
         std::lock_guard<std::mutex> lock(mutex_);
+        auto journal = journalFor(request.agentId);
+        if (!journal) {
+            return std::unexpected(journal.error());
+        }
+        if (request.snapshot) {
+            const std::string content = R"({"baseSeq":)" + std::to_string(request.baseSeq) +
+                                        R"(,"states":)" + request.states + "}";
+            if (auto saved = peacock::writeFileAtomic(dir_ / (request.agentId + ".snapshot"), content); !saved) {
+                return std::unexpected("cannot write snapshot: " + saved.error());
+            }
+            if (auto rebased = (*journal)->rebase(request.baseSeq); !rebased) {
+                return std::unexpected("cannot restart journal: " + rebased.error().message);
+            }
+            return Stored{(*journal)->watermark(), false};
+        }
+        for (const Item& item : request.items) {
+            const auto outcome = (*journal)->accept(item.seq, item.payload);
+            if (!outcome) {
+                return std::unexpected("cannot store event: " + outcome.error().message);
+            }
+            if (*outcome == peacock::JournalOutcome::Gap) {
+                return Stored{(*journal)->watermark(), true};
+            }
+        }
+        return Stored{(*journal)->watermark(), false};
+    }
+
+private:
+    std::expected<peacock::EventJournal*, std::string> journalFor(const std::string& agentId) {
         auto found = journals_.find(agentId);
         if (found == journals_.end()) {
             auto opened = peacock::EventJournal::open(dir_ / (agentId + ".journal"));
@@ -197,24 +310,37 @@ public:
             }
             found = journals_.emplace(agentId, std::move(*opened)).first;
         }
-        peacock::EventJournal& journal = found->second;
-        for (const Item& item : items) {
-            const auto outcome = journal.accept(item.seq, item.payload);
-            if (!outcome) {
-                return std::unexpected("cannot store event: " + outcome.error().message);
-            }
-            if (*outcome == peacock::JournalOutcome::Gap) {
-                return std::make_pair(journal.watermark(), true);
-            }
-        }
-        return std::make_pair(journal.watermark(), false);
+        return &found->second;
     }
 
-private:
     std::filesystem::path dir_;
     std::mutex mutex_;
     std::map<std::string, peacock::EventJournal> journals_;
 };
+
+/**
+ * @brief Returns the epoch of the database, creating a new one if the journal directory has none.
+ * @return The epoch text, or an error message.
+ */
+std::expected<std::string, std::string> loadOrCreateEpoch(const std::filesystem::path& dir) {
+    const std::filesystem::path file = dir / "epoch";
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec)) {
+        std::ifstream in(file, std::ios::binary);
+        std::string epoch((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (!epoch.empty()) {
+            return epoch;
+        }
+    }
+    std::random_device device;
+    char buffer[17];
+    std::snprintf(buffer, sizeof(buffer), "%08x%08x", device(), device());
+    const std::string epoch = buffer;
+    if (auto written = peacock::writeFileAtomic(file, epoch); !written) {
+        return std::unexpected("cannot write epoch: " + written.error());
+    }
+    return epoch;
+}
 
 /**
  * @brief Escapes a text for a JSON string literal.
@@ -263,6 +389,11 @@ int main(int argc, char** argv) {
                      ec.message().c_str());
         return 1;
     }
+    const auto epoch = loadOrCreateEpoch(options.journalDir);
+    if (!epoch) {
+        std::fprintf(stderr, "%s\n", epoch.error().c_str());
+        return 1;
+    }
 
     Journals journals{options.journalDir};
     std::atomic<long> dropRemaining{options.dropReplies};
@@ -272,26 +403,26 @@ int main(int argc, char** argv) {
     });
 
     server.Post("/events", [&](const httplib::Request& req, httplib::Response& res) {
-        const auto batch = parseBatch(req.body);
-        if (!batch) {
+        const auto request = parseRequest(req.body);
+        if (!request) {
             res.status = 400;
-            res.set_content(R"({"error":)" + jsonQuote(batch.error()) + "}", "application/json");
+            res.set_content(R"({"error":)" + jsonQuote(request.error()) + "}", "application/json");
             return;
         }
-        const auto stored = journals.store(batch->first, batch->second);
+        const auto stored = journals.store(*request);
         if (!stored) {
             res.status = 500;
             res.set_content(R"({"error":)" + jsonQuote(stored.error()) + "}", "application/json");
             return;
         }
-        // Test hook: the events are stored, but the agent does not learn it.
+        // Test hook: the request is stored, but the agent does not learn it.
         if (dropRemaining.fetch_sub(1) > 0) {
             res.status = 503;
             res.set_content(R"({"error":"reply withheld by --drop-replies"})", "application/json");
             return;
         }
-        res.set_content(R"({"ackedSeq":)" + std::to_string(stored->first) + R"(,"gap":)" +
-                            (stored->second ? "true" : "false") + "}",
+        res.set_content(R"({"ackedSeq":)" + std::to_string(stored->watermark) + R"(,"gap":)" +
+                            (stored->gap ? "true" : "false") + R"(,"epoch":)" + jsonQuote(*epoch) + "}",
                         "application/json");
     });
 

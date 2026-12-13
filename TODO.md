@@ -73,10 +73,13 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 
 ## Eventi e centrale (aggiunte)
 
-- [ ] Epoca del centrale: se il DB del centrale viene perso, l'agente deve inviare uno snapshot ricavato dai file, non il log (prevista nel documento di design).
-- [ ] Ordine evento-stato: un crash tra la scrittura dell'evento e quella dello stato lascia un evento per uno stato non applicato. Serve una riconciliazione all'avvio che emetta una correzione.
-- [ ] Il centrale `peacock_central` è un ricevitore minimo: manca la coda, la macchina a stati dei run e la raccolta dei run; `--drop-replies` è solo un hook di test.
+- [x] Epoca del centrale: il database del ricevitore ha un'epoca (`epoch` nella directory dei journal), restituita in ogni risposta. Se cambia, l'agente invia uno snapshot degli stati attuali (`baseSeq` + stati) invece del log, e il journal riparte da `#base B`. Test: `tests/agent_events.sh`, scenario 5; unitari: `testRebaseStartsAfterBase`.
+- [x] Ordine evento-stato: il log viene scritto prima dello stato (`logged_state` nella directory del tentativo). Dopo un crash, all'avvio e a ogni poll il monitor confronta `logged_state` con lo stato e ri-logga lo stato corrente se differiscono; un tentativo senza `logged_state` (precedente alla consegna) viene adottato senza invii. Test: scenario 4.
+- [ ] Il centrale `peacock_central` è un ricevitore minimo: manca la coda, la macchina a stati dei run e la raccolta dei run. È il dispatcher completo, non ancora avviato.
+- [ ] `--drop-replies` è un hook di test del centrale: resta nel binario, non va usato in produzione.
+- [ ] Perdita del DB dell'agente (non del centrale): oggi, se `events.log` viene cancellato, il `seq` riparte da 1 e il centrale risponde con un `ackedSeq` maggiore del log, causando errori ripetuti. Serve un'epoca anche lato agente.
 - [ ] Misura del throughput di consegna con molti agenti, e calibrazione della dimensione del batch (oggi 100 eventi per richiesta).
+- [ ] Ogni poll del monitor rilegge `logged_state` di tutti i tentativi: da misurare con molti tentativi, eventualmente con un indice in memoria.
 
 ## Trasferimento file
 
