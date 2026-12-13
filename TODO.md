@@ -21,14 +21,14 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] TLS obbligatorio (OpenSSL): l'agente parte solo con `--cert` e `--key` (`SSLServer`), `HTTPLIB_REQUIRE_OPENSSL=ON`; HTTP in chiaro non riceve risposta. Verificato con certificato autofirmato di test.
 - [x] Ammissione dei run idempotente sul `attemptId` (`POST /runs/{attemptId}/start`): lock di avvio `mkdir` nella cartella del tentativo, stato `ACCEPTED` persistito; un secondo comando risponde con lo stato esistente (200), un lock senza stato risponde 409, un id non valido 400. Verificato con 20 richieste concorrenti: un solo run ammesso.
 - [x] Lancio del processo tramite il wrapper distaccato: `peacock_wrapper` possiede il job con `TK4CPP::Process`, l'agente lo avvia con `start_detached`, la richiesta di start è `{"command",...}` o `{"template",...}`. Verificato end-to-end con job reali (exit code, stdout, template con `inputArgs`). Un lancio fallito passa a `START_FAIL`. Limiti: output dei job su file senza limite di dimensione.
-- [ ] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato.
+- [x] Invio degli eventi dal log al dispatcher, con un solo thread di invio che legge dall'ultimo `seq` confermato. Il log è scritto con `fsync` e ogni transizione viene registrata prima di essere applicata: se la scrittura dell'evento fallisce, lo stato non cambia. Il centrale è `peacock_central` (`src/central/`): `POST /events` con journal per agente, deduplica sul `seq`, rilevamento dei buchi, ack con `ackedSeq`.
 - [x] Lock senza stato visibile come `ORPHANED_START` dopo timeout (`--orphan-timeout`, default 60 s, da calibrare); `GET /runs` elenca i tentativi. L'agente non sostituisce mai un orfano; lo sblocco richiede la dichiarazione dell'operatore.
 - [x] Documento a parte sul formato dei file del wrapper (`docs/Peacock-wrapper-formato-file.md`), in stato di proposta da rivedere prima del codice.
 - [x] Ricostruzione dello stato dai file dei wrapper (`peacock::recoverAttempt`): ordine di `docs/Peacock-wrapper-formato-file.md` sezione 6, pid riciclato riconosciuto dallo starttime, file corrotti segnalati e mai indovinati. Verificato su Linux con processo reale e figlio terminato; 34 controlli.
 - [x] Collegamento della ricostruzione all'avvio: `reconcileRuns` riscrive lo stato in `RUNNING`, `TERMINATED`, `NOT_CONFIRMED` o `CORRUPT`; `TERMINATED` è finale. Verificato end-to-end con processo vivo, processo terminato e wrapper corrotto; secondo avvio senza modifiche.
 - [x] Aggiornamento in tempo reale: un thread monitor riconcilia ogni `--poll-ms` (default 1000 ms, da calibrare). Misurato con poll 200 ms: RUNNING in 149–219 ms, TERMINATED in 140 ms, NOT_CONFIRMED in 225 ms (una prova per transizione, non statistica). Thread sanitizer: 0 segnalazioni.
-- [ ] Invio al centrale dei cambi di stato (oggi lo stato resta solo sul nodo agente).
-- [ ] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato.
+- [x] Invio al centrale dei cambi di stato (oggi lo stato resta solo sul nodo agente).
+- [x] Test di integrazione: crash dell'agente tra append e ack, riinvio, nessun evento perso o duplicato. Test: `tests/agent_events.sh` (consegna normale, risposte perse con `--drop-replies`, `SIGKILL` dell'agente con eventi in sospeso e centrale fermo). Test unitari del journal: `tests/event_journal_test.cpp`.
 - [x] Test del cancel prima di `identity`: `tests/agent_cancel_early.sh` (202, `TERMINATED` / `KILLED_BY_REQUEST`, nessun processo residuo).
 - [x] Wrapper in ritardo dopo un riavvio dell'agente con un tentativo `ACCEPTED` senza `identity`. Prima: il tentativo restava `ACCEPTED` per sempre (occupava uno slot) e, se il wrapper arrivava dopo, passava a `RUNNING` con il job vivo. Ora: `ACCEPTED` senza file diventa `START_FAIL` con `cancel_requested`; un `START_FAIL` non diventa mai `RUNNING`, e il suo job viene fermato. Test: `tests/agent_late_wrapper_restart.sh` (fallisce sul codice precedente) e `testFailedStartIsNeverReportedRunning`.
 
@@ -70,6 +70,13 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [ ] Verifica delle risorse prima del lancio: sistema operativo, RAM libera, spazio disco, programmi installati.
 - [ ] Template di esecuzione con derivazione da altri template e stima RAM dichiarata nel template o fornita dall'utente.
 - [ ] Storico dei picchi RAM per template effettivo, e uso della RAM misurata al posto di quella dichiarata nel calcolo della coda.
+
+## Eventi e centrale (aggiunte)
+
+- [ ] Epoca del centrale: se il DB del centrale viene perso, l'agente deve inviare uno snapshot ricavato dai file, non il log (prevista nel documento di design).
+- [ ] Ordine evento-stato: un crash tra la scrittura dell'evento e quella dello stato lascia un evento per uno stato non applicato. Serve una riconciliazione all'avvio che emetta una correzione.
+- [ ] Il centrale `peacock_central` è un ricevitore minimo: manca la coda, la macchina a stati dei run e la raccolta dei run; `--drop-replies` è solo un hook di test.
+- [ ] Misura del throughput di consegna con molti agenti, e calibrazione della dimensione del batch (oggi 100 eventi per richiesta).
 
 ## Trasferimento file
 

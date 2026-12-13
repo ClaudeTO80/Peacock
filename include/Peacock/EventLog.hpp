@@ -24,6 +24,7 @@ enum class EventLogErrorCode {
     IoError,        ///< The underlying file could not be read, written or renamed.
     CorruptRecord,  ///< A record in the file does not follow the expected format.
     UnknownSeq,     ///< The acknowledged sequence number is beyond the last appended one.
+    InvalidPayload, ///< The payload contains a line break, which the one-record-per-line format cannot hold.
 };
 
 /**

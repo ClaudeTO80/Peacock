@@ -12,6 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(PEACOCK_BUILD_TESTS "Build the Peacock unit tests" ON)
 option(PEACOCK_BUILD_AGENT "Build the Peacock agent and wrapper executables" ON)
 option(PEACOCK_BUILD_DISPATCH "Build the Peacock dispatcher client (peacock_dispatch)" ON)
+option(PEACOCK_BUILD_CENTRAL "Build the Peacock event receiver (peacock_central)" ON)
 
 # Third-party: cpp-httplib (header-only HTTP server/client), pinned as a submodule.
 # The agent is TLS-only, so configuration fails if OpenSSL is not found.
@@ -45,7 +46,8 @@ add_library(peacock_core
     src/JobSpec.cpp
     src/AttemptSpec.cpp
     src/Scheduler.cpp
-    src/SystemMemory.cpp)
+    src/SystemMemory.cpp
+    src/EventJournal.cpp)
 target_include_directories(peacock_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -53,9 +55,17 @@ target_include_directories(peacock_core
 target_link_libraries(peacock_core PRIVATE TK4CPP::JSON)
 target_compile_options(peacock_core PRIVATE -Wall -Wextra -Wpedantic)
 
+# The HTTPS client is shared by the dispatcher client and the agent, which calls the dispatcher to deliver events.
+if(PEACOCK_BUILD_AGENT OR PEACOCK_BUILD_DISPATCH)
+    add_library(peacock_client STATIC src/dispatch/AgentClient.cpp)
+    target_include_directories(peacock_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(peacock_client PUBLIC httplib::httplib)
+    target_compile_options(peacock_client PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 if(PEACOCK_BUILD_AGENT)
-    add_executable(peacock_agent src/agent/main.cpp)
-    target_link_libraries(peacock_agent PRIVATE peacock_core httplib::httplib TK4CPP::Process)
+    add_executable(peacock_agent src/agent/main.cpp src/agent/EventSender.cpp)
+    target_link_libraries(peacock_agent PRIVATE peacock_core peacock_client httplib::httplib TK4CPP::Process TK4CPP::JSON)
     target_compile_definitions(peacock_agent PRIVATE PEACOCK_VERSION="${PROJECT_VERSION}")
     target_compile_options(peacock_agent PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -64,12 +74,13 @@ if(PEACOCK_BUILD_AGENT)
     target_compile_options(peacock_wrapper PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-if(PEACOCK_BUILD_DISPATCH)
-    add_library(peacock_client STATIC src/dispatch/AgentClient.cpp)
-    target_include_directories(peacock_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(peacock_client PUBLIC httplib::httplib)
-    target_compile_options(peacock_client PRIVATE -Wall -Wextra -Wpedantic)
+if(PEACOCK_BUILD_CENTRAL)
+    add_executable(peacock_central src/central/main.cpp)
+    target_link_libraries(peacock_central PRIVATE peacock_core httplib::httplib TK4CPP::JSON)
+    target_compile_options(peacock_central PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
+if(PEACOCK_BUILD_DISPATCH)
     add_executable(peacock_dispatch src/dispatch/main.cpp)
     target_link_libraries(peacock_dispatch PRIVATE peacock_client)
     target_compile_options(peacock_dispatch PRIVATE -Wall -Wextra -Wpedantic)
@@ -103,6 +114,11 @@ if(PEACOCK_BUILD_TESTS)
     target_compile_options(peacock_queue_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME queue COMMAND peacock_queue_tests)
 
+    add_executable(peacock_event_journal_tests tests/event_journal_test.cpp)
+    target_link_libraries(peacock_event_journal_tests PRIVATE peacock_core)
+    target_compile_options(peacock_event_journal_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME event_journal COMMAND peacock_event_journal_tests)
+
     if(PEACOCK_BUILD_AGENT)
         add_test(NAME wrapper_smoke
                  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/wrapper_smoke.sh $<TARGET_FILE:peacock_wrapper>)
@@ -134,6 +150,13 @@ if(PEACOCK_BUILD_TESTS)
                  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_mtls.sh
                          $<TARGET_FILE:peacock_agent>)
         set_tests_properties(agent_mtls PROPERTIES SKIP_RETURN_CODE 77)
+        if(PEACOCK_BUILD_CENTRAL)
+            add_test(NAME agent_events
+                     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_events.sh
+                             $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>
+                             $<TARGET_FILE:peacock_central>)
+            set_tests_properties(agent_events PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
         if(PEACOCK_BUILD_DISPATCH)
             add_test(NAME dispatch_mtls
                      COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/dispatch_mtls.sh

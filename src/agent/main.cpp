@@ -11,18 +11,24 @@
  * certificates. A client without such a certificate is refused during the handshake (mutual TLS).
  * On SIGINT or SIGTERM the agent enters the `DRAINING` state: it keeps answering
  * `/health` with that state for a short grace window, so the dispatcher can see
- * the announced shutdown, then closes the listener. The event log is added in a
- * later version.
+ * the announced shutdown, then closes the listener.
+ *
+ * With `--central HOST:PORT` every run-state change is first appended to a durable event log and then
+ * applied; a separate thread delivers the logged events to the dispatcher in sequence order and
+ * acknowledges them, so an event is kept until the dispatcher has stored it.
  */
 #include <httplib.h>
 
 #include "Peacock/AtomicFile.hpp"
+#include "Peacock/EventJournal.hpp"
+#include "Peacock/EventLog.hpp"
 #include "Peacock/AttemptRecovery.hpp"
 #include "Peacock/JobSpec.hpp"
 #include "Peacock/AttemptSpec.hpp"
 #include "Peacock/RunRegistry.hpp"
 #include "Peacock/Scheduler.hpp"
 #include "Peacock/SystemMemory.hpp"
+#include "EventSender.hpp"
 
 #include <TK4CPP/Process.hpp>
 
@@ -39,6 +45,7 @@
 #include <string_view>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -94,6 +101,12 @@ struct Options {
     std::size_t maxJobs = defaultMaxJobs();  ///< Concurrency limit: jobs launched and not yet finished.
     std::int64_t agingMinutes = 10;        ///< Waiting minutes that add one point to a queued job's score.
     std::int64_t reserveAfterMinutes = 30; ///< Wait after which a blocked job holds the queue.
+    std::string centralAddress;            ///< HOST:PORT of the dispatcher; empty: events are not delivered.
+    std::string centralCaPath;             ///< PEM CA that signed the dispatcher's server certificate.
+    std::string centralCertPath;           ///< PEM client certificate this agent presents to the dispatcher.
+    std::string centralKeyPath;            ///< PEM private key of centralCertPath.
+    std::string agentId;                   ///< Identifier of this agent in the dispatcher.
+    std::string eventsFile = "peacock-events.log";  ///< Durable log of run-state events.
 };
 
 /**
@@ -131,7 +144,9 @@ bool parseArgs(int argc, char** argv, Options& out) {
         const std::string arg = argv[i];
         if (arg == "--cert" || arg == "--key" || arg == "--client-ca" || arg == "--runs-dir" || arg == "--templates-dir" ||
             arg == "--orphan-timeout" || arg == "--poll-ms" || arg == "--max-jobs" ||
-            arg == "--aging-minutes" || arg == "--reserve-after-minutes") {
+            arg == "--aging-minutes" || arg == "--reserve-after-minutes" || arg == "--central" ||
+            arg == "--central-ca" || arg == "--central-cert" || arg == "--central-key" ||
+            arg == "--agent-id" || arg == "--events-file") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -142,6 +157,18 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.keyPath = value;
             } else if (arg == "--client-ca") {
                 out.clientCaPath = value;
+            } else if (arg == "--central") {
+                out.centralAddress = value;
+            } else if (arg == "--central-ca") {
+                out.centralCaPath = value;
+            } else if (arg == "--central-cert") {
+                out.centralCertPath = value;
+            } else if (arg == "--central-key") {
+                out.centralKeyPath = value;
+            } else if (arg == "--agent-id") {
+                out.agentId = value;
+            } else if (arg == "--events-file") {
+                out.eventsFile = value;
             } else if (arg == "--runs-dir") {
                 out.runsDir = value;
             } else if (arg == "--templates-dir") {
@@ -176,6 +203,14 @@ bool parseArgs(int argc, char** argv, Options& out) {
             }
             portSeen = true;
         } else {
+            return false;
+        }
+    }
+    if (!out.centralAddress.empty()) {
+        // Delivering events needs the dispatcher's address, the CA that signed it, this agent's
+        // certificate and an identifier the dispatcher can tell apart from the other agents.
+        if (out.centralCaPath.empty() || out.centralCertPath.empty() || out.centralKeyPath.empty() ||
+            !peacock::isValidAgentId(out.agentId) || out.centralAddress.find(':') == std::string::npos) {
             return false;
         }
     }
@@ -453,6 +488,8 @@ int main(int argc, char** argv) {
                      "usage: %s [port] --cert CERT.pem --key KEY.pem --client-ca CA.pem [--runs-dir DIR] "
                      "[--templates-dir DIR] [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] "
                      "[--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M] "
+                     "[--central HOST:PORT --central-ca CA.pem --central-cert CERT.pem --central-key KEY.pem "
+                     "--agent-id ID] [--events-file FILE] "
                      "(TLS and client certificates are required; peacock_wrapper must sit next to the agent)\n",
                      argv[0]);
         return 2;
@@ -491,6 +528,32 @@ int main(int argc, char** argv) {
     // Idempotent per attemptId: a repeated request never starts a second run.
     peacock::RunRegistry registry(
         options.runsDir, std::chrono::seconds(options.orphanTimeoutSeconds));
+
+    // Every state change is logged before it is applied, so the dispatcher hears about each state the agent
+    // holds. The log is opened before reconciliation, which may change states too.
+    std::mutex eventsMutex;
+    std::optional<peacock::EventLog> eventLog;
+    const bool deliverEvents = !options.centralAddress.empty();
+    if (deliverEvents) {
+        auto opened = peacock::EventLog::open(options.eventsFile);
+        if (!opened) {
+            std::fprintf(stderr, "cannot open event log %s: %s\n", options.eventsFile.c_str(),
+                         opened.error().message.c_str());
+            return 1;
+        }
+        eventLog.emplace(std::move(*opened));
+        registry.setStateObserver([&eventLog, &eventsMutex](std::string_view attemptId,
+                                                             std::string_view state)
+                                      -> std::expected<void, std::string> {
+            const std::string payload = peacock::eventPayload(attemptId, state, epochMilliseconds());
+            std::lock_guard<std::mutex> lock(eventsMutex);
+            const auto appended = eventLog->append(payload);
+            if (!appended) {
+                return std::unexpected("event not logged: " + appended.error().message);
+            }
+            return {};
+        });
+    }
 
     // The agent does not trust its memory after a restart: states are rebuilt from the
     // wrapper files before any request is served.
@@ -658,6 +721,23 @@ int main(int argc, char** argv) {
 
     std::thread serving([&server] { server.listen_after_bind(); });
 
+    // Delivery to the dispatcher runs in its own thread and never blocks a run or a request.
+    std::atomic<bool> senderStop{false};
+    std::thread sender;
+    if (deliverEvents) {
+        const auto colon = options.centralAddress.rfind(':');
+        peacock::CentralSettings settings;
+        settings.endpoint.host = options.centralAddress.substr(0, colon);
+        settings.endpoint.port = std::atoi(options.centralAddress.c_str() + colon + 1);
+        settings.endpoint.caPath = options.centralCaPath;
+        settings.endpoint.certPath = options.centralCertPath;
+        settings.endpoint.keyPath = options.centralKeyPath;
+        settings.agentId = options.agentId;
+        sender = std::thread([&eventLog, &eventsMutex, &senderStop, settings] {
+            peacock::EventSender(*eventLog, eventsMutex, settings).run(senderStop);
+        });
+    }
+
     // Real-time state: recompute non-final attempts from their wrapper files. This
     // thread is the only writer of states after startup; the HTTP handlers only read
     // them and create new attempts.
@@ -701,5 +781,9 @@ int main(int argc, char** argv) {
     serving.join();
     g_monitorStop = true;
     monitor.join();
+    senderStop = true;
+    if (sender.joinable()) {
+        sender.join();
+    }
     return 0;
 }

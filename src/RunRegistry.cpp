@@ -139,6 +139,10 @@ std::expected<StartResult, RunRegistryError> RunRegistry::start(std::string_view
     return StartResult{StartOutcome::InProgress, {}};
 }
 
+void RunRegistry::setStateObserver(StateObserver observer) {
+    observer_ = std::move(observer);
+}
+
 std::expected<void, RunRegistryError> RunRegistry::setState(std::string_view attemptId,
                                                            std::string_view state) {
     if (!isValidAttemptId(attemptId)) {
@@ -151,6 +155,12 @@ std::expected<void, RunRegistryError> RunRegistry::setState(std::string_view att
     if (!std::filesystem::is_directory(attemptDir, ec)) {
         return std::unexpected(RunRegistryError{
             RunRegistryErrorCode::IoError, "attempt does not exist"});
+    }
+    if (observer_) {
+        if (auto observed = observer_(attemptId, state); !observed) {
+            return std::unexpected(RunRegistryError{
+                RunRegistryErrorCode::IoError, "state not recorded: " + observed.error()});
+        }
     }
     if (!writeAtomically(attemptDir / kStateFile, std::string(state))) {
         return std::unexpected(RunRegistryError{

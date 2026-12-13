@@ -9,6 +9,8 @@
 #include <fstream>
 #include <string_view>
 #include <system_error>
+#include <unistd.h>
+
 #include <utility>
 
 namespace peacock {
@@ -16,6 +18,15 @@ namespace peacock {
 namespace {
 
 constexpr std::string_view kStatePrefix = "#state ";
+
+/**
+ * @brief Flushes a stdio stream and forces its data to the disk.
+ * @param file Open stream.
+ * @return true if both steps succeeded.
+ */
+bool syncFile(FILE* file) {
+    return std::fflush(file) == 0 && ::fsync(::fileno(file)) == 0;
+}
 
 /**
  * @brief Escapes a payload so that it fits on one line.
@@ -89,21 +100,24 @@ std::expected<std::uint64_t, EventLogError> parseU64(std::string_view text) {
 std::expected<void, EventLogError> rewrite(const std::filesystem::path& path, std::uint64_t lastSeq,
                                            std::uint64_t ackedSeq,
                                            const std::vector<EventRecord>& records) {
+    std::string content;
+    content += std::string(kStatePrefix) + std::to_string(lastSeq) + ' ' + std::to_string(ackedSeq) + '\n';
+    for (const auto& r : records) {
+        content += std::to_string(r.seq) + '\t' + escape(r.payload) + '\n';
+    }
+
     auto tmp = path;
     tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
-        if (!out) {
-            return std::unexpected(EventLogError{EventLogErrorCode::IoError, "cannot open temporary file"});
-        }
-        out << kStatePrefix << lastSeq << ' ' << ackedSeq << '\n';
-        for (const auto& r : records) {
-            out << r.seq << '\t' << escape(r.payload) << '\n';
-        }
-        out.flush();
-        if (!out) {
-            return std::unexpected(EventLogError{EventLogErrorCode::IoError, "cannot write temporary file"});
-        }
+    FILE* out = std::fopen(tmp.c_str(), "wb");
+    if (out == nullptr) {
+        return std::unexpected(EventLogError{EventLogErrorCode::IoError, "cannot open temporary file"});
+    }
+    const bool written = std::fwrite(content.data(), 1, content.size(), out) == content.size();
+    // The file must reach the disk before the rename: otherwise a crash can leave an empty log.
+    const bool synced = written && syncFile(out);
+    std::fclose(out);
+    if (!synced) {
+        return std::unexpected(EventLogError{EventLogErrorCode::IoError, "cannot write temporary file"});
     }
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
@@ -174,16 +188,17 @@ std::expected<EventLog, EventLogError> EventLog::open(const std::filesystem::pat
 
 std::expected<std::uint64_t, EventLogError> EventLog::append(const std::string& payload) {
     const std::uint64_t seq = lastSeq_ + 1;
-    {
-        std::ofstream out(path_, std::ios::app | std::ios::binary);
-        if (!out) {
-            return std::unexpected(EventLogError{EventLogErrorCode::IoError, "cannot open log for append"});
-        }
-        out << seq << '\t' << escape(payload) << '\n';
-        out.flush();
-        if (!out) {
-            return std::unexpected(EventLogError{EventLogErrorCode::IoError, "cannot write record"});
-        }
+    const std::string line = std::to_string(seq) + '\t' + escape(payload) + '\n';
+    FILE* out = std::fopen(path_.c_str(), "ab");
+    if (out == nullptr) {
+        return std::unexpected(EventLogError{EventLogErrorCode::IoError, "cannot open log for append"});
+    }
+    // The record must be on the disk before the caller treats the event as logged.
+    const bool written = std::fwrite(line.data(), 1, line.size(), out) == line.size();
+    const bool synced = written && syncFile(out);
+    std::fclose(out);
+    if (!synced) {
+        return std::unexpected(EventLogError{EventLogErrorCode::IoError, "cannot write record"});
     }
     lastSeq_ = seq;
     pending_.push_back(EventRecord{seq, payload});

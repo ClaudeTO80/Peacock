@@ -21,6 +21,7 @@
 #include <chrono>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -70,6 +71,14 @@ struct RunRegistryError {
 };
 
 /**
+ * @brief Hook called before a state change is written.
+ * @details Returning an error cancels the change: the stored state keeps its previous value. The agent
+ *          uses it to log a transition before applying it, so no state exists that was never reported.
+ */
+using StateObserver =
+    std::function<std::expected<void, std::string>(std::string_view attemptId, std::string_view state)>;
+
+/**
  * @brief Filesystem-backed registry of admitted attempts.
  *
  * Layout: `<root>/<attemptId>/state` holds the state of the attempt. The state
@@ -113,6 +122,12 @@ public:
     std::expected<void, RunRegistryError> setState(std::string_view attemptId, std::string_view state);
 
     /**
+     * @brief Installs the hook called before every state change; an empty function removes it.
+     * @param observer Hook to install.
+     */
+    void setStateObserver(StateObserver observer);
+
+    /**
      * @brief Directory that holds one subdirectory per attempt.
      * @return The registry root.
      */
@@ -128,6 +143,7 @@ public:
 private:
     std::filesystem::path root_;          ///< Directory that holds one subdirectory per attempt.
     std::chrono::seconds orphanTimeout_;  ///< Age after which a stateless lock is orphaned.
+    StateObserver observer_;              ///< Optional hook run before each state write.
 };
 
 }  // namespace peacock
