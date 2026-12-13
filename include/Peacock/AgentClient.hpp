@@ -49,8 +49,13 @@ public:
     /** @brief Builds a client for @p endpoint; no connection is opened yet. */
     explicit AgentClient(AgentEndpoint endpoint);
 
-    /** @brief Sends `GET path`. */
-    [[nodiscard]] std::expected<AgentReply, AgentError> get(std::string_view path) const;
+    /**
+     * @brief Sends `GET path` with optional extra headers.
+     * @param headers Name and value pairs added to the request, for example `Authorization`.
+     */
+    [[nodiscard]] std::expected<AgentReply, AgentError> get(
+        std::string_view path,
+        const std::vector<std::pair<std::string, std::string>>& headers = {}) const;
 
     /**
      * @brief Sends `POST path` with a JSON body and optional extra headers.

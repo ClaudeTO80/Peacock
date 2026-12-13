@@ -162,6 +162,45 @@ int main() {
         CHECK(sim->priority == 0);
     }
 
+    // Dispatch spec: the expanded job the central sends to the agent.
+    const auto good = peacock::parseDispatchSpec(
+        R"({"command":"/bin/sleep","args":["60"],"ramMb":100,"priority":3,"workdir":"/tmp"})");
+    CHECK(good.has_value());
+    if (good) {
+        CHECK(good->command == "/bin/sleep");
+        CHECK(good->args.size() == 1 && good->args[0] == "60");
+        CHECK(good->ramMb == 100);
+        CHECK(good->priority == 3);
+        CHECK(good->workdir == "/tmp");
+    }
+    CHECK(peacock::parseDispatchSpec(R"({"command":"/bin/true","ramMb":1})").has_value());
+    CHECK(!peacock::parseDispatchSpec(R"({"args":[],"ramMb":1})").has_value());           // command missing
+    CHECK(!peacock::parseDispatchSpec(R"({"command":"","ramMb":1})").has_value());        // empty command
+    CHECK(!peacock::parseDispatchSpec(R"({"command":"/bin/true"})").has_value());         // ramMb missing
+    CHECK(!peacock::parseDispatchSpec(R"({"command":"/bin/true","ramMb":0})").has_value());
+    CHECK(!peacock::parseDispatchSpec(R"({"command":"/bin/true","ramMb":"8"})").has_value());
+    CHECK(!peacock::parseDispatchSpec(R"({"command":"/bin/true","ramMb":1,"priority":5000})").has_value());
+    CHECK(!peacock::parseDispatchSpec(R"({"command":"/bin/true","ramMb":1,"workdir":"rel"})").has_value());
+    CHECK(!peacock::parseDispatchSpec(R"({"command":"/bin/true","ramMb":1,"template":{}})").has_value());
+    CHECK(!peacock::parseDispatchSpec(R"({"template":{"name":"sim","version":"1"}})").has_value());
+
+    // Round trip: what the central serializes, the agent parses back unchanged.
+    peacock::JobSpec job;
+    job.command = "/bin/echo";
+    job.args = {"a \"quoted\" arg", "back\\slash", "line\nbreak"};
+    job.workdir = "/var/tmp";
+    job.ramMb = 2048;
+    job.priority = -7;
+    const auto back = peacock::parseDispatchSpec(peacock::serializeDispatchSpec(job));
+    CHECK(back.has_value());
+    if (back) {
+        CHECK(back->command == job.command);
+        CHECK(back->args == job.args);
+        CHECK(back->workdir == job.workdir);
+        CHECK(back->ramMb == job.ramMb);
+        CHECK(back->priority == job.priority);
+    }
+
     std::filesystem::remove_all(templates);
     std::printf("job_spec: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

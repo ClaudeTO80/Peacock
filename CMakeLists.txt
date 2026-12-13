@@ -59,7 +59,7 @@ target_link_libraries(peacock_core PRIVATE TK4CPP::JSON)
 target_compile_options(peacock_core PRIVATE -Wall -Wextra -Wpedantic)
 
 # The HTTPS client is shared by the dispatcher client and the agent, which calls the dispatcher to deliver events.
-if(PEACOCK_BUILD_AGENT OR PEACOCK_BUILD_DISPATCH)
+if(PEACOCK_BUILD_AGENT OR PEACOCK_BUILD_DISPATCH OR PEACOCK_BUILD_CENTRAL)
     add_library(peacock_client STATIC src/dispatch/AgentClient.cpp)
     target_include_directories(peacock_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(peacock_client PUBLIC httplib::httplib)
@@ -83,9 +83,15 @@ target_include_directories(peacock_trust PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(peacock_trust PUBLIC TK4CPP::JWT TK4CPP::Crypto TK4CPP::DB peacock_core)
 target_compile_options(peacock_trust PRIVATE -Wall -Wextra -Wpedantic)
 
+# The dispatcher's runs and attempts: queue, dispatch and transition rules, kept in a database.
+add_library(peacock_runs STATIC src/central/RunStore.cpp)
+target_include_directories(peacock_runs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(peacock_runs PUBLIC TK4CPP::DB peacock_core)
+target_compile_options(peacock_runs PRIVATE -Wall -Wextra -Wpedantic)
+
 if(PEACOCK_BUILD_CENTRAL)
     add_executable(peacock_central src/central/main.cpp)
-    target_link_libraries(peacock_central PRIVATE peacock_core peacock_trust httplib::httplib TK4CPP::JSON TK4CPP::JWT TK4CPP::Crypto)
+    target_link_libraries(peacock_central PRIVATE peacock_core peacock_trust peacock_runs peacock_client httplib::httplib TK4CPP::JSON TK4CPP::JWT TK4CPP::Crypto)
     target_compile_options(peacock_central PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
@@ -123,6 +129,11 @@ if(PEACOCK_BUILD_TESTS)
     target_compile_options(peacock_queue_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME queue COMMAND peacock_queue_tests)
 
+    add_executable(peacock_run_store_tests tests/run_store_test.cpp)
+    target_link_libraries(peacock_run_store_tests PRIVATE peacock_runs)
+    target_compile_options(peacock_run_store_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME run_store COMMAND peacock_run_store_tests)
+
     add_executable(peacock_event_journal_tests tests/event_journal_test.cpp)
     target_link_libraries(peacock_event_journal_tests PRIVATE peacock_core)
     target_compile_options(peacock_event_journal_tests PRIVATE -Wall -Wextra -Wpedantic)
@@ -147,10 +158,10 @@ if(PEACOCK_BUILD_TESTS)
                  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_cancel_early.sh
                          $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>)
         set_tests_properties(agent_cancel_early PROPERTIES SKIP_RETURN_CODE 77)
-        add_test(NAME agent_launch_backlog
-                 COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_launch_backlog.sh
+        add_test(NAME agent_failed_launch
+                 COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_failed_launch.sh
                          $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>)
-        set_tests_properties(agent_launch_backlog PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(agent_failed_launch PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME agent_late_wrapper_restart
                  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_late_wrapper_restart.sh
                          $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>)
@@ -169,6 +180,13 @@ if(PEACOCK_BUILD_TESTS)
                      COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_trust.sh
                              $<TARGET_FILE:peacock_central>)
             set_tests_properties(agent_trust PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+        if(PEACOCK_BUILD_CENTRAL AND PEACOCK_BUILD_DISPATCH)
+            add_test(NAME central_runs
+                     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/central_runs.sh
+                             $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>
+                             $<TARGET_FILE:peacock_central> $<TARGET_FILE:peacock_dispatch>)
+            set_tests_properties(central_runs PROPERTIES SKIP_RETURN_CODE 77)
         endif()
         if(PEACOCK_BUILD_DISPATCH)
             add_test(NAME dispatch_mtls

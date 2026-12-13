@@ -33,7 +33,10 @@
 #include <httplib.h>
 
 #include "Peacock/AtomicFile.hpp"
+#include "Peacock/AgentClient.hpp"
 #include "Peacock/EventJournal.hpp"
+#include "Peacock/JobSpec.hpp"
+#include "Peacock/RunStore.hpp"
 #include "Peacock/Trust.hpp"
 
 #include <TK4CPP/JSON/Json.h>
@@ -49,6 +52,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -84,6 +88,15 @@ struct Options {
     std::string revocation = "kid";              ///< `kid` or `jti`; see Trust.
     std::string adminTokenPath;                  ///< File with the operator's token; required.
     long dropReplies = 0;                        ///< Test hook: answers to withhold after storing.
+    std::string runsDbPath = "peacock-runs.db";       ///< SQLite file of the runs and their attempts.
+    std::string templatesDir = "peacock-templates";   ///< Root of the job templates (the dispatcher expands them).
+    std::string agentId;                              ///< Agent that receives the dispatched runs.
+    std::string agentAddress;                         ///< HOST:PORT of that agent; empty: nothing is dispatched.
+    std::string agentCaPath;                          ///< PEM CA that signed the agent's server certificate.
+    std::string agentCertPath;                        ///< PEM client certificate presented to the agent.
+    std::string agentKeyPath;                         ///< PEM private key of agentCertPath.
+    long dispatchMilliseconds = 1000;                 ///< Interval of the dispatch loop.
+    long maxStartFailures = 3;                        ///< Start failures after which a run is INFRA.
 };
 
 /**
@@ -95,7 +108,10 @@ bool parseArgs(int argc, char** argv, Options& out) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--cert" || arg == "--key" || arg == "--client-ca" || arg == "--journal-dir" ||
-            arg == "--drop-replies" || arg == "--db" || arg == "--revocation" || arg == "--admin-token-file") {
+            arg == "--drop-replies" || arg == "--db" || arg == "--revocation" || arg == "--admin-token-file" ||
+            arg == "--runs-db" || arg == "--templates-dir" || arg == "--agent-id" || arg == "--agent" ||
+            arg == "--agent-ca" || arg == "--agent-cert" || arg == "--agent-key" || arg == "--dispatch-ms" ||
+            arg == "--max-start-failures") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -114,13 +130,39 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.revocation = value;
             } else if (arg == "--admin-token-file") {
                 out.adminTokenPath = value;
+            } else if (arg == "--runs-db") {
+                out.runsDbPath = value;
+            } else if (arg == "--templates-dir") {
+                out.templatesDir = value;
+            } else if (arg == "--agent-id") {
+                out.agentId = value;
+            } else if (arg == "--agent") {
+                out.agentAddress = value;
+            } else if (arg == "--agent-ca") {
+                out.agentCaPath = value;
+            } else if (arg == "--agent-cert") {
+                out.agentCertPath = value;
+            } else if (arg == "--agent-key") {
+                out.agentKeyPath = value;
             } else {
                 char* end = nullptr;
                 const long number = std::strtol(value.c_str(), &end, 10);
                 if (end == value.c_str() || *end != '\0' || number < 0) {
                     return false;
                 }
-                out.dropReplies = number;
+                if (arg == "--dispatch-ms") {
+                    if (number < 10) {
+                        return false;
+                    }
+                    out.dispatchMilliseconds = number;
+                } else if (arg == "--max-start-failures") {
+                    if (number < 1) {
+                        return false;
+                    }
+                    out.maxStartFailures = number;
+                } else {
+                    out.dropReplies = number;
+                }
             }
         } else if (!portSeen) {
             char* end = nullptr;
@@ -133,6 +175,10 @@ bool parseArgs(int argc, char** argv, Options& out) {
         } else {
             return false;
         }
+    }
+    if (!out.agentAddress.empty() &&
+        (out.agentId.empty() || out.agentCaPath.empty() || out.agentCertPath.empty() || out.agentKeyPath.empty())) {
+        return false;  // dispatching needs the agent's name and the certificates to call it
     }
     return !out.certPath.empty() && !out.keyPath.empty() && !out.clientCaPath.empty() && !out.adminTokenPath.empty();
 }
@@ -509,12 +555,185 @@ std::expected<std::map<std::string, std::string>, std::string> stringMembers(con
 /**
  * @brief Runs the receiving end until a termination signal.
  */
+/**
+ * @brief Milliseconds since the Unix epoch.
+ */
+std::int64_t epochMilliseconds() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+/**
+ * @brief A string member of a JSON object, or std::nullopt when it is missing or not a string.
+ */
+std::optional<std::string> stringMember(const TK4CPP::JSON::Value::Object& object, const char* name) {
+    const TK4CPP::JSON::Value* value = member(object, name);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    const auto text = value->asString();
+    if (!text) {
+        return std::nullopt;
+    }
+    return *text;
+}
+
+/**
+ * @brief Applies the states an agent reported to the run store: the events of a batch, then a snapshot if any.
+ * @details Applying is idempotent, so an event that is delivered again changes nothing. The events are applied
+ *          before they are stored, so a failure here leaves them unacknowledged and the agent sends them again.
+ */
+std::expected<void, std::string> applyEventStates(peacock::RunStore& runs, const Request& request,
+                                                  std::int64_t maxStartFailures) {
+    for (const Item& item : request.items) {
+        const auto event = TK4CPP::JSON::parse(item.payload);
+        if (!event) {
+            return std::unexpected("event payload is not JSON");
+        }
+        const auto object = event->asObject();
+        if (!object) {
+            return std::unexpected("event payload is not an object");
+        }
+        const auto attemptId = stringMember(object->get(), "attemptId");
+        const auto state = stringMember(object->get(), "state");
+        if (!attemptId || !state) {
+            return std::unexpected("event needs attemptId and state");
+        }
+        if (auto done = runs.applyAgentState(request.agentId, *attemptId, *state, maxStartFailures); !done) {
+            return std::unexpected(done.error());
+        }
+    }
+    if (request.snapshot) {
+        const auto states = TK4CPP::JSON::parse(request.states);
+        if (!states) {
+            return std::unexpected("snapshot states are not JSON");
+        }
+        const auto list = states->asArray();
+        if (!list) {
+            return std::unexpected("snapshot states are not an array");
+        }
+        for (const TK4CPP::JSON::Value& element : list->get()) {
+            const auto entry = element.asObject();
+            if (!entry) {
+                return std::unexpected("each snapshot state must be an object");
+            }
+            const auto attemptId = stringMember(entry->get(), "attemptId");
+            const auto state = stringMember(entry->get(), "state");
+            if (!attemptId || !state) {
+                return std::unexpected("each snapshot state needs attemptId and state");
+            }
+            if (auto done = runs.applyAgentState(request.agentId, *attemptId, *state, maxStartFailures); !done) {
+                return std::unexpected(done.error());
+            }
+        }
+    }
+    return {};
+}
+
+/**
+ * @brief Records the agent's answer to a start call.
+ * @return false when the agent cannot take more work now, so the dispatch loop should stop for this round.
+ */
+bool handleStartReply(peacock::RunStore& runs, const peacock::AttemptRecord& attempt,
+                      const std::expected<peacock::AgentReply, peacock::AgentError>& reply) {
+    if (!reply) {
+        std::fprintf(stderr, "dispatch %s: agent unreachable: %s\n", attempt.attemptId.c_str(),
+                     reply.error().message.c_str());
+        return false;
+    }
+    if (reply->status == 200 || reply->status == 202) {
+        (void)runs.confirm(attempt.attemptId);
+        return true;
+    }
+    if (reply->status == 503) {
+        // No room on the agent right now: the attempt never existed there, so it is closed and the run waits.
+        (void)runs.closeAttempt(attempt.attemptId, peacock::attempt_state::kRefused, peacock::run_state::kQueued,
+                                "NO_CAPACITY");
+        return false;
+    }
+    if (reply->status == 400) {
+        (void)runs.closeAttempt(attempt.attemptId, peacock::attempt_state::kRejected, peacock::run_state::kRejected,
+                                "agent refused the job: " + reply->body);
+        return true;
+    }
+    std::fprintf(stderr, "dispatch %s: agent answered %d\n", attempt.attemptId.c_str(), reply->status);
+    return false;
+}
+
+/**
+ * @brief One round of dispatch: resend starts not yet accepted, start queued runs, forward cancellations.
+ * @details Starts go out one run at a time and the round stops at the first refusal, so a full agent is not
+ *          asked again and again in the same round. A cancelled run whose attempt was never admitted by the
+ *          agent (404 on cancel) is closed here, because the agent will send no event for it.
+ */
+void dispatchRound(peacock::RunStore& runs, const peacock::AgentClient& client, const std::string& agentId) {
+    if (const auto pending = runs.unconfirmed()) {
+        for (const peacock::AttemptRecord& attempt : *pending) {
+            const auto run = runs.run(attempt.runId);
+            if (!run || !run->has_value() || (*run)->cancelRequested) {
+                continue;  // a cancellation settles this attempt in the last step
+            }
+            const auto reply = client.post("/runs/" + attempt.attemptId + "/start", (*run)->specJson);
+            if (!handleStartReply(runs, attempt, reply)) {
+                break;
+            }
+        }
+    }
+
+    if (const auto queue = runs.queued()) {
+        for (const peacock::RunRecord& run : *queue) {
+            const auto attempt = runs.beginAttempt(run.runId, agentId, epochMilliseconds());
+            if (!attempt) {
+                continue;  // no longer queued (cancelled meanwhile)
+            }
+            const auto reply = client.post("/runs/" + attempt->attemptId + "/start", run.specJson);
+            if (!handleStartReply(runs, *attempt, reply)) {
+                break;
+            }
+        }
+    }
+
+    if (const auto cancels = runs.attemptsToCancel()) {
+        for (const peacock::AttemptRecord& attempt : *cancels) {
+            const auto reply = client.post("/runs/" + attempt.attemptId + "/cancel", "{}");
+            if (!reply) {
+                std::fprintf(stderr, "cancel %s: agent unreachable: %s\n", attempt.attemptId.c_str(),
+                             reply.error().message.c_str());
+            } else if (reply->status == 404) {
+                (void)runs.closeAttempt(attempt.attemptId, "CANCELLED", peacock::run_state::kCancelled, "");
+            }
+        }
+    }
+}
+
+/**
+ * @brief A run and its attempts, as JSON.
+ */
+std::string runJson(const peacock::RunRecord& run, const std::vector<peacock::AttemptRecord>& attempts) {
+    std::string out = R"({"runId":)" + jsonQuote(run.runId) + R"(,"state":)" + jsonQuote(run.state) +
+                      R"(,"reason":)" + jsonQuote(run.reason) + R"(,"cancelRequested":)" +
+                      (run.cancelRequested ? "true" : "false") + R"(,"attempts":[)";
+    for (std::size_t i = 0; i < attempts.size(); ++i) {
+        const peacock::AttemptRecord& a = attempts[i];
+        if (i > 0) {
+            out += ',';
+        }
+        out += R"({"attemptId":)" + jsonQuote(a.attemptId) + R"(,"agentId":)" + jsonQuote(a.agentId) +
+               R"(,"number":)" + std::to_string(a.number) + R"(,"state":)" + jsonQuote(a.state) +
+               R"(,"confirmed":)" + (a.confirmed ? "true" : "false") + "}";
+    }
+    return out + "]}";
+}
+
 int main(int argc, char** argv) {
     Options options;
     if (!parseArgs(argc, argv, options)) {
         std::fprintf(stderr,
-                     "usage: %s [port] --cert CERT.pem --key KEY.pem --client-ca CA.pem [--journal-dir DIR] "
-                     "[--drop-replies N]\n",
+                     "usage: %s [port] --cert CERT.pem --key KEY.pem --client-ca CA.pem --admin-token-file FILE "
+                     "[--journal-dir DIR] [--db FILE] [--revocation kid|jti] [--runs-db FILE] [--templates-dir DIR] "
+                     "[--agent HOST:PORT --agent-id ID --agent-ca CA.pem --agent-cert CERT.pem --agent-key KEY.pem] "
+                     "[--dispatch-ms N] [--max-start-failures N] [--drop-replies N]\n",
                      argv[0]);
         return 2;
     }
@@ -556,6 +775,27 @@ int main(int argc, char** argv) {
     if (!trust) {
         std::fprintf(stderr, "%s\n", trust.error().c_str());
         return 1;
+    }
+    const auto runsOpened = peacock::RunStore::open(options.runsDbPath);
+    if (!runsOpened) {
+        std::fprintf(stderr, "%s\n", runsOpened.error().c_str());
+        return 1;
+    }
+    peacock::RunStore& runs = **runsOpened;
+    std::optional<peacock::AgentClient> agentClient;
+    if (!options.agentAddress.empty()) {
+        const auto colon = options.agentAddress.rfind(':');
+        if (colon == std::string::npos) {
+            std::fprintf(stderr, "--agent must be HOST:PORT\n");
+            return 2;
+        }
+        peacock::AgentEndpoint endpoint;
+        endpoint.host = options.agentAddress.substr(0, colon);
+        endpoint.port = std::atoi(options.agentAddress.c_str() + colon + 1);
+        endpoint.caPath = options.agentCaPath;
+        endpoint.certPath = options.agentCertPath;
+        endpoint.keyPath = options.agentKeyPath;
+        agentClient.emplace(endpoint);
     }
 
     Journals journals{options.journalDir};
@@ -668,6 +908,10 @@ int main(int argc, char** argv) {
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(
                                                     claims->expiresAt.time_since_epoch()).count()));
         }
+        if (auto applied = applyEventStates(runs, *request, options.maxStartFailures); !applied) {
+            sendError(res, 500, "cannot apply the states of the agent: " + applied.error());
+            return;
+        }
         const auto stored = journals.store(*request);
         if (!stored) {
             sendError(res, 500, stored.error());
@@ -684,6 +928,88 @@ int main(int argc, char** argv) {
                         "application/json");
     });
 
+    server.Post("/runs", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!sameSecret(bearerToken(req), *adminSecret)) {
+            sendError(res, 401, "operator token required");
+            return;
+        }
+        const std::string submissionId = req.get_header_value("X-Submission-Id");
+        if (!peacock::isValidAgentId(submissionId)) {
+            sendError(res, 400, "header X-Submission-Id is required: 1 to 64 characters from [A-Za-z0-9_-]");
+            return;
+        }
+        const auto job = peacock::parseJobRequest(req.body, options.templatesDir);
+        if (!job) {
+            sendError(res, 400, job.error().message);
+            return;
+        }
+        const auto submitted = runs.submit(submissionId, *job, epochMilliseconds());
+        if (!submitted) {
+            sendError(res, 500, submitted.error());
+            return;
+        }
+        if (submitted->conflict) {
+            sendError(res, 409, "submission id was already used for a different job");
+            return;
+        }
+        const auto run = runs.run(submitted->runId);
+        if (!run || !run->has_value()) {
+            sendError(res, 500, "submitted run cannot be read back");
+            return;
+        }
+        res.status = submitted->created ? 202 : 200;
+        res.set_content(R"({"runId":)" + jsonQuote(submitted->runId) + R"(,"state":)" + jsonQuote((*run)->state) + "}",
+                        "application/json");
+    });
+
+    server.Get(R"(/runs/([^/]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!sameSecret(bearerToken(req), *adminSecret)) {
+            sendError(res, 401, "operator token required");
+            return;
+        }
+        const std::string runId = req.matches[1];
+        const auto run = runs.run(runId);
+        if (!run) {
+            sendError(res, 500, run.error());
+            return;
+        }
+        if (!run->has_value()) {
+            sendError(res, 404, "unknown runId");
+            return;
+        }
+        const auto attempts = runs.attempts(runId);
+        if (!attempts) {
+            sendError(res, 500, attempts.error());
+            return;
+        }
+        res.set_content(runJson(**run, *attempts), "application/json");
+    });
+
+    server.Post(R"(/runs/([^/]+)/cancel)", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!sameSecret(bearerToken(req), *adminSecret)) {
+            sendError(res, 401, "operator token required");
+            return;
+        }
+        const std::string runId = req.matches[1];
+        const auto run = runs.run(runId);
+        if (!run) {
+            sendError(res, 500, run.error());
+            return;
+        }
+        if (!run->has_value()) {
+            sendError(res, 404, "unknown runId");
+            return;
+        }
+        const auto state = runs.requestCancel(runId);
+        if (!state) {
+            sendError(res, 409, state.error());
+            return;
+        }
+        res.status = *state == peacock::run_state::kCancelled ? 200 : 202;
+        res.set_content(R"({"runId":)" + jsonQuote(runId) + R"(,"state":)" + jsonQuote(*state) + "}",
+                        "application/json");
+    });
+
     if (!server.bind_to_port(kHost, options.port)) {
         std::fprintf(stderr, "cannot bind %s:%d\n", kHost, options.port);
         return 1;
@@ -694,10 +1020,22 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     std::thread serving([&server] { server.listen_after_bind(); });
+    // Dispatch loop: sends queued runs to the agent, once per interval, until shutdown.
+    std::thread dispatcher([&runs, &agentClient, &options] {
+        while (g_shutdownRequested == 0) {
+            for (long waited = 0; waited < options.dispatchMilliseconds && g_shutdownRequested == 0; waited += 50) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (g_shutdownRequested == 0 && agentClient) {
+                dispatchRound(runs, *agentClient, options.agentId);
+            }
+        }
+    });
     while (g_shutdownRequested == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     server.stop();
     serving.join();
+    dispatcher.join();
     return 0;
 }

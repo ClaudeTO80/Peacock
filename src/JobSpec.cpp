@@ -8,6 +8,7 @@
 #include <TK4CPP/JSON/Value.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <string>
 #include <fstream>
@@ -408,4 +409,106 @@ std::expected<JobSpec, JobSpecError> parseJobRequest(std::string_view body, cons
     return expandTemplate(templateRef->get(), templatesDir);
 }
 
+std::expected<JobSpec, JobSpecError> parseDispatchSpec(std::string_view body) {
+    const auto root = TK4CPP::JSON::parse(body);
+    if (!root) {
+        return std::unexpected(reject("body is not valid JSON"));
+    }
+    const auto objectRef = root->asObject();
+    if (!objectRef) {
+        return std::unexpected(reject("body must be a JSON object"));
+    }
+    const JsonObject& object = objectRef->get();
+    if (auto known = rejectUnknown(object, {"command", "args", "workdir", "ramMb", "priority"}, ""); !known) {
+        return std::unexpected(known.error());
+    }
+
+    JobSpec job;
+    const auto command = optionalString(object, "command", "");
+    if (!command) return std::unexpected(command.error());
+    if (!command->has_value() || (*command)->empty() || (*command)->find('\0') != std::string::npos) {
+        return std::unexpected(reject("command is required and must be a non-empty string without NUL"));
+    }
+    job.command = **command;
+
+    auto args = stringArray(object, "args", "");
+    if (!args) return std::unexpected(args.error());
+    for (const std::string& arg : *args) {
+        if (arg.find('\0') != std::string::npos) {
+            return std::unexpected(reject("args may not contain NUL"));
+        }
+    }
+    job.args = std::move(*args);
+
+    const auto workdir = optionalString(object, "workdir", "");
+    if (!workdir) return std::unexpected(workdir.error());
+    if (workdir->has_value()) {
+        if (!(*workdir)->empty() && !std::filesystem::path(**workdir).is_absolute()) {
+            return std::unexpected(reject("workdir must be absolute"));
+        }
+        job.workdir = **workdir;
+    }
+
+    const auto ram = object.find("ramMb");
+    if (ram == object.end()) {
+        return std::unexpected(reject("ramMb is required"));
+    }
+    const auto ramValue = ram->second.asInt64();
+    if (!ramValue || *ramValue < 1 || *ramValue > kMaxRamMb) {
+        return std::unexpected(reject("ramMb must be an integer from 1 to 1 TiB"));
+    }
+    job.ramMb = *ramValue;
+
+    if (const auto prio = object.find("priority"); prio != object.end()) {
+        const auto value = prio->second.asInt64();
+        if (!value || *value < -1000 || *value > 1000) {
+            return std::unexpected(reject("priority must be an integer from -1000 to 1000"));
+        }
+        job.priority = *value;
+    }
+    return job;
+}
+
+namespace {
+
+/// Quotes a text as a JSON string: quotes, backslashes and control characters are escaped.
+std::string quoteText(const std::string& text) {
+    std::string out = "\"";
+    for (const char c : text) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(static_cast<unsigned char>(c)));
+                    out += buf;
+                } else {
+                    out += c;
+                }
+        }
+    }
+    return out + "\"";
+}
+
+}  // namespace
+
+std::string serializeDispatchSpec(const JobSpec& job) {
+    std::string out = R"({"command":)" + quoteText(job.command) + R"(,"args":[)";
+    for (std::size_t i = 0; i < job.args.size(); ++i) {
+        if (i > 0) out += ',';
+        out += quoteText(job.args[i]);
+    }
+    out += "]";
+    if (!job.workdir.empty()) {
+        out += R"(,"workdir":)" + quoteText(job.workdir);
+    }
+    out += R"(,"ramMb":)" + std::to_string(job.ramMb) + R"(,"priority":)" + std::to_string(job.priority) + "}";
+    return out;
+}
+
 }  // namespace peacock
+

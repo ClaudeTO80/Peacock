@@ -53,8 +53,8 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 ## Coda sul nodo centrale (da `docs/Peacock-coda-centrale.md`)
 
 - [x] Decisione: la coda dei run vive sul nodo centrale; l'agente ammette solo ciò che può lanciare subito.
-- [ ] Approvazione delle scelte della specifica (sezione 8): agente senza coda con `503 NO_CAPACITY`; template solo sul centrale; capacità per polling; `peacock_dispatch` verso il centrale; `runId` e `attemptId = <runId>-a<n>`; database `--runs-db` separato.
-- [ ] Fase A: registro dei run, `POST /runs`, scheduler su un agente. Test di integrazione dedicati.
+- [x] Approvazione delle scelte della specifica (sezione 8), approvate in chat ("Ok tutte"): agente senza coda con `503 NO_CAPACITY`; template solo sul centrale; capacità per polling; `peacock_dispatch` verso il centrale; `runId` e `attemptId = <runId>-a<n>`; database `--runs-db` separato.
+- [x] Fase A: registro dei run (`peacock::RunStore`, SQLite in `--runs-db`), `POST /runs`, `GET /runs/{runId}`, cancel, scheduler su un agente (`--agent`), agente senza coda con `503 NO_CAPACITY`. Test: `run_store` (47 controlli), `central_runs`, `agent_e2e`, `agent_failed_launch`, `dispatch_mtls`. Non ancora sul centrale: invecchiamento, backfill, prenotazione.
 - [ ] Fase B: `GET /capacity` sull'agente, polling dal centrale, matching e ranking multi-agente.
 - [ ] Fase C: retry e `DECLARED_DEAD` sul dispatcher.
 

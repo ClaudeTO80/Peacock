@@ -75,7 +75,7 @@ noca_status=$?
 
 # 2. Start the agent with the trusted client CA.
 "$AGENT" "$PORT" --cert "$TMP/cert.pem" --key "$TMP/key.pem" --client-ca "$TMP/trusted/ca.pem" \
-    --runs-dir "$TMP/runs" --templates-dir "$TMP/templates" >"$TMP/agent.log" 2>&1 &
+    --runs-dir "$TMP/runs" >"$TMP/agent.log" 2>&1 &
 AGENT_PID=$!
 
 TRUSTED_ARGS="--cacert $TMP/cert.pem --cert $TMP/trusted/client.pem --key $TMP/trusted/client-key.pem"

@@ -1,28 +1,34 @@
 /**
  * @file main.cpp
- * @brief Command-line dispatcher client: calls one Peacock agent over mutual TLS.
+ * @brief Command-line dispatcher client: submits runs to the central node and inspects agents, over mutual TLS.
  * @details Usage:
- *          `peacock_dispatch --agent HOST:PORT --ca CA.pem --cert CERT.pem --key KEY.pem COMMAND [ARGS]`
+ *          `peacock_dispatch --central HOST:PORT --token-file FILE --ca CA.pem --cert CERT.pem --key KEY.pem COMMAND`
+ *          `peacock_dispatch --agent HOST:PORT --ca CA.pem --cert CERT.pem --key KEY.pem COMMAND`
  *
- *          Commands:
+ *          Central commands (need --central and --token-file, the operator token):
+ *          - `submit SUBMISSION TEMPLATE VERSION [--option K=V]... [--input ARG]...`  POST /runs, with the header
+ *            `X-Submission-Id: SUBMISSION`. Repeating the same submission id returns the same run.
+ *          - `status RUN`                          GET /runs/RUN
+ *          - `cancel RUN`                          POST /runs/RUN/cancel
+ *
+ *          Agent commands (need --agent, for diagnosis only; they do not need the token):
  *          - `health`                              GET /health
  *          - `runs`                                GET /runs
- *          - `start ATTEMPT TEMPLATE VERSION [--option K=V]... [--input ARG]...`  POST /runs/ATTEMPT/start
- *          - `cancel ATTEMPT`                      POST /runs/ATTEMPT/cancel
  *
  *          The answer body goes to stdout. Exit status:
- *          - 0: the agent answered with a 2xx status;
- *          - 1: the agent answered with another status (its body is printed on stderr);
- *          - 2: invalid command line;
- *          - 3: the agent could not be reached, or the TLS handshake failed (certificate refused, untrusted CA).
+ *          - 0: the server answered with a 2xx status;
+ *          - 1: the server answered with another status (its body is printed on stderr);
+ *          - 2: invalid command line or unreadable token file;
+ *          - 3: the server could not be reached, or the TLS handshake failed (certificate refused, untrusted CA).
  */
 #include "Peacock/AgentClient.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,15 +39,20 @@ constexpr int kExitRejected = 1;
 constexpr int kExitUsage = 2;
 constexpr int kExitUnreachable = 3;
 
+using Headers = std::vector<std::pair<std::string, std::string>>;
+using Reply = std::expected<peacock::AgentReply, peacock::AgentError>;
+
 /**
  * @brief Parsed command line.
  */
 struct Command {
-    peacock::AgentEndpoint endpoint;                              ///< Agent and certificates.
-    std::string name;                                             ///< health, runs, start or cancel.
+    bool central = false;                                         ///< --central was given instead of --agent.
+    peacock::AgentEndpoint endpoint;                              ///< Server and certificates.
+    std::string tokenPath;                                        ///< Operator token file (central only).
+    std::string name;                                             ///< Command name.
     std::vector<std::string> positional;                          ///< Arguments of the command.
-    std::vector<std::pair<std::string, std::string>> options;     ///< `--option K=V` of start.
-    std::vector<std::string> inputs;                              ///< `--input ARG` of start.
+    std::vector<std::pair<std::string, std::string>> options;     ///< `--option K=V` of submit.
+    std::vector<std::string> inputs;                              ///< `--input ARG` of submit.
 };
 
 /**
@@ -49,10 +60,11 @@ struct Command {
  */
 void printUsage(const char* program) {
     std::fprintf(stderr,
-                 "usage: %s --agent HOST:PORT --ca CA.pem --cert CERT.pem --key KEY.pem COMMAND [ARGS]\n"
-                 "commands: health | runs | start ATTEMPT TEMPLATE VERSION [--option K=V]... [--input ARG]... "
-                 "| cancel ATTEMPT\n",
-                 program);
+                 "usage: %s --central HOST:PORT --token-file FILE --ca CA.pem --cert CERT.pem --key KEY.pem\n"
+                 "           submit SUBMISSION TEMPLATE VERSION [--option K=V]... [--input ARG]... | status RUN | "
+                 "cancel RUN\n"
+                 "   or: %s --agent HOST:PORT --ca CA.pem --cert CERT.pem --key KEY.pem health | runs\n",
+                 program, program);
 }
 
 /**
@@ -78,27 +90,42 @@ std::optional<std::pair<std::string, int>> parseHostPort(const std::string& text
  */
 std::optional<Command> parseCommandLine(int argc, char** argv) {
     Command cmd;
-    std::string agent, ca, cert, key;
+    std::string server, ca, cert, key;
     int i = 1;
     for (; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--agent" || arg == "--ca" || arg == "--cert" || arg == "--key") {
+        if (arg == "--agent" || arg == "--central" || arg == "--token-file" || arg == "--ca" || arg == "--cert" ||
+            arg == "--key") {
             if (i + 1 >= argc) {
                 return std::nullopt;
             }
             const std::string value = argv[++i];
-            if (arg == "--agent") agent = value;
-            else if (arg == "--ca") ca = value;
-            else if (arg == "--cert") cert = value;
-            else key = value;
+            if (arg == "--agent" || arg == "--central") {
+                if (!server.empty()) {
+                    return std::nullopt;  // exactly one of --agent and --central
+                }
+                cmd.central = arg == "--central";
+                server = value;
+            } else if (arg == "--token-file") {
+                cmd.tokenPath = value;
+            } else if (arg == "--ca") {
+                ca = value;
+            } else if (arg == "--cert") {
+                cert = value;
+            } else {
+                key = value;
+            }
         } else {
             break;  // first non-option argument is the command
         }
     }
-    if (i >= argc || agent.empty() || ca.empty() || cert.empty() || key.empty()) {
+    if (i >= argc || server.empty() || ca.empty() || cert.empty() || key.empty()) {
         return std::nullopt;
     }
-    const auto hostPort = parseHostPort(agent);
+    if (cmd.central && cmd.tokenPath.empty()) {
+        return std::nullopt;
+    }
+    const auto hostPort = parseHostPort(server);
     if (!hostPort) {
         return std::nullopt;
     }
@@ -107,7 +134,7 @@ std::optional<Command> parseCommandLine(int argc, char** argv) {
 
     for (; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (cmd.name == "start" && (arg == "--option" || arg == "--input")) {
+        if (cmd.name == "submit" && (arg == "--option" || arg == "--input")) {
             if (i + 1 >= argc) {
                 return std::nullopt;
             }
@@ -129,9 +156,31 @@ std::optional<Command> parseCommandLine(int argc, char** argv) {
 }
 
 /**
- * @brief Builds the JSON body of a start request for a template.
+ * @brief Reads the operator token from a file, without surrounding whitespace.
+ * @return The token, or std::nullopt if the file cannot be read or is empty.
  */
-std::string startBody(const Command& cmd, const std::string& templateName, const std::string& version) {
+std::optional<std::string> readToken(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        return std::nullopt;
+    }
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    std::string token = buffer.str();
+    while (!token.empty() && (token.back() == '\n' || token.back() == '\r' || token.back() == ' ')) {
+        token.pop_back();
+    }
+    if (token.empty()) {
+        return std::nullopt;
+    }
+    return token;
+}
+
+/**
+ * @brief Builds the JSON body of a submission for a template, the form the central node expects.
+ */
+std::string submitBody(const Command& cmd, const std::string& templateName, const std::string& version) {
+    // The central node reads options and inputArgs inside the template object, and rejects other members.
     std::string body = R"({"template":{"name":)" + peacock::jsonQuote(templateName) +
                        R"(,"version":)" + peacock::jsonQuote(version);
     if (!cmd.options.empty()) {
@@ -157,7 +206,7 @@ std::string startBody(const Command& cmd, const std::string& templateName, const
 }  // namespace
 
 /**
- * @brief Runs one command against the agent.
+ * @brief Runs one command against the server.
  * @return The exit status described in the file comment.
  */
 int main(int argc, char** argv) {
@@ -169,16 +218,29 @@ int main(int argc, char** argv) {
     const Command& cmd = *parsed;
     const peacock::AgentClient client(cmd.endpoint);
 
-    std::expected<peacock::AgentReply, peacock::AgentError> reply = std::unexpected(peacock::AgentError{});
-    if (cmd.name == "health" && cmd.positional.empty()) {
+    Headers auth;
+    if (cmd.central) {
+        const auto token = readToken(cmd.tokenPath);
+        if (!token) {
+            std::fprintf(stderr, "peacock_dispatch: cannot read the operator token in %s\n", cmd.tokenPath.c_str());
+            return kExitUsage;
+        }
+        auth.emplace_back("Authorization", "Bearer " + *token);
+    }
+
+    Reply reply = std::unexpected(peacock::AgentError{});
+    if (!cmd.central && cmd.name == "health" && cmd.positional.empty()) {
         reply = client.get("/health");
-    } else if (cmd.name == "runs" && cmd.positional.empty()) {
+    } else if (!cmd.central && cmd.name == "runs" && cmd.positional.empty()) {
         reply = client.get("/runs");
-    } else if (cmd.name == "start" && cmd.positional.size() == 3) {
-        const std::string path = "/runs/" + cmd.positional[0] + "/start";
-        reply = client.post(path, startBody(cmd, cmd.positional[1], cmd.positional[2]));
-    } else if (cmd.name == "cancel" && cmd.positional.size() == 1) {
-        reply = client.post("/runs/" + cmd.positional[0] + "/cancel", "");
+    } else if (cmd.central && cmd.name == "submit" && cmd.positional.size() == 3) {
+        Headers headers = auth;
+        headers.emplace_back("X-Submission-Id", cmd.positional[0]);
+        reply = client.post("/runs", submitBody(cmd, cmd.positional[1], cmd.positional[2]), headers);
+    } else if (cmd.central && cmd.name == "status" && cmd.positional.size() == 1) {
+        reply = client.get("/runs/" + cmd.positional[0], auth);
+    } else if (cmd.central && cmd.name == "cancel" && cmd.positional.size() == 1) {
+        reply = client.post("/runs/" + cmd.positional[0] + "/cancel", "", auth);
     } else {
         printUsage(argv[0]);
         return kExitUsage;
@@ -192,6 +254,6 @@ int main(int argc, char** argv) {
         std::printf("%s\n", reply->body.c_str());
         return kExitOk;
     }
-    std::fprintf(stderr, "peacock_dispatch: agent answered %d: %s\n", reply->status, reply->body.c_str());
+    std::fprintf(stderr, "peacock_dispatch: server answered %d: %s\n", reply->status, reply->body.c_str());
     return kExitRejected;
 }
