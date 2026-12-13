@@ -41,6 +41,7 @@ Componenti presenti:
   La revoca è `kid` (default: si rimuove la chiave dell'agente, quindi tutti i suoi token smettono di valere)
   oppure `jti` (si rifiuta un singolo token per identificatore fino alla scadenza). La modalità è salvata nel
   database `--db` (SQLite): un database creato in una modalità viene rifiutato nell'altra.
+- `peacock_dispatch` — client a riga di comando verso un agente, con mutual TLS: `health`, `runs`, `start`, `cancel`.
 - `peacock_agent` — agente HTTPS che ascolta solo su `127.0.0.1`:
   - `GET /health` → `UP`, oppure `DRAINING` per 2 s dopo SIGINT/SIGTERM;
   - `POST /runs/{attemptId}/start` → valida il body, ammette il tentativo in modo idempotente
@@ -140,6 +141,7 @@ I valori di default sono ragionevoli ma non misurati: vanno calibrati su carico 
   quindi `/health` risponde anche mentre l'agente aspetta che l'operatore lo consenta.
 - Coda, stati dei run e lancio dal centrale non sono ancora implementati.
 - Il design completo è in `docs/Peacock-riepilogo-decisioni.md`; le voci aperte sono in `TODO.md`.
+- La specifica della macchina a stati del tentativo è in `docs/Peacock-macchina-a-stati.md` (bozza, in attesa di approvazione).
 
 ## Dipendenze
 
@@ -247,7 +249,8 @@ del 12 dicembre 2026, sul ramo `fix/agent-launch-durability` (commit `2a3ffed`),
 | GCC 13.3, AddressSanitizer + UndefinedBehaviorSanitizer | build OK; `ctest` 5/5 passati, nessun report dei sanitizer; stessi conteggi dei test unitari |
 | GCC 13.3, ThreadSanitizer | non rieseguito su questo ramo; l'ultima esecuzione risale al ramo precedente |
 | Stato corrente, 12 dicembre 2026, `fix/agent-launch-durability` (`2a3ffed`) | GCC 13.3, Debug, `-Werror`: `ctest` 12/12 passati, con `agent_late_start`, `agent_responsive`, `agent_e2e`, `agent_cancel_early`, `agent_launch_backlog` e `agent_late_wrapper_restart`; `attempt_recovery`: 71 controlli, 0 falliti; GCC 13.3 con ASan + UBSan: `ctest` 12/12 passati, nessun report. `agent_e2e` è stato verificato anche su una copia senza il limite di slot: 7 controlli falliscono, come atteso. Il conteggio dei controlli delle suite unitarie non è rieseguito in questa riga |
-| Stato corrente, 13 dicembre 2026, `main` (`e1f19c3`), TK4CPP `b0393e2`, GCC 13.3, Debug, Ninja | build OK; `ctest` 17/17 passati, compresi `agent_events` (agente reale, enrollment e token su `/events`, consegna con risposte perse e riavvii), `agent_trust` (enrollment, token falsi → `401`, revoca `kid` e `jti` che sopravvive ai riavvii, DB con modalità diversa rifiutato) e `dispatch_mtls`. Non rieseguiti ASan e ThreadSanitizer su questo ramo |
+| Stato corrente, 13 dicembre 2026, ramo `docs/macchina-a-stati` su `main` (`1823520`), TK4CPP `b0393e2`, GCC 13.3, Debug, `-Werror`, Ninja (eseguito per questa riga) | build OK senza warning; `ctest` 17/17 passati: sei test unitari (`event_log`, `run_registry`, `attempt_recovery`, `job_spec`, `queue`, `event_journal`), `wrapper_smoke` e dieci test di integrazione (`agent_late_start`, `agent_responsive`, `agent_e2e`, `agent_cancel_early`, `agent_launch_backlog`, `agent_late_wrapper_restart`, `agent_mtls`, `agent_events`, `agent_trust`, `dispatch_mtls`). ASan, UBSan e ThreadSanitizer non rieseguiti su questo ramo |
+| 13 dicembre 2026, `main` (`e1f19c3`), TK4CPP `b0393e2`, GCC 13.3, Debug, Ninja | build OK; `ctest` 17/17 passati, compresi `agent_events` (agente reale, enrollment e token su `/events`, consegna con risposte perse e riavvii), `agent_trust` (enrollment, token falsi → `401`, revoca `kid` e `jti` che sopravvive ai riavvii, DB con modalità diversa rifiutato) e `dispatch_mtls`. Non rieseguiti ASan e ThreadSanitizer su questo ramo |
 | Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL` (versione precedente alla coda: con la coda la risposta è `202` e il fallimento compare come `START_FAIL`, vedi `tests/agent_launch_backlog.sh`); retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 | Coda, unit (`queue`) | selezione per punteggio, FIFO a parità, slot, backfill, prenotazione, invecchiamento, contabilità della memoria, parsing di `/proc/meminfo`, round-trip di `attempt.json` |
 | Clang 19, libstdc++, Debug, `-Werror` (verificato il 12 dicembre 2026) | build OK; `ctest` 12/12 passati; ASan + UBSan: `ctest` 12/12, nessun report; ThreadSanitizer: `ctest` 12/12, nessun report |
@@ -262,26 +265,33 @@ un job che produce molto output (il test usa output di poche righe).
 ## Struttura
 
 ```
+include/Peacock/AgentClient.hpp     client HTTPS verso l'agente (usato da peacock_dispatch)
 include/Peacock/AtomicFile.hpp      scrittura atomica dei file di stato
 include/Peacock/AttemptRecovery.hpp ricostruzione dello stato dai file del wrapper
-include/Peacock/EventLog.hpp        log di eventi
-include/Peacock/JobSpec.hpp         parsing della richiesta di start (da template)
 include/Peacock/AttemptSpec.hpp     `attempt.json`: il job ammesso, scritto prima dello stato QUEUED
+include/Peacock/EventJournal.hpp    journal degli eventi verso il centrale (batch, stream, epoca)
+include/Peacock/EventLog.hpp        log di eventi persistente, con seq e ack
+include/Peacock/Identity.hpp        chiave dell'agente e prova di possesso per l'enrollment
+include/Peacock/JobSpec.hpp         parsing della richiesta di start (da template)
+include/Peacock/RunRegistry.hpp     registro dei tentativi, ammissione idempotente
 include/Peacock/Scheduler.hpp       scelta dei job in coda (punteggio, slot, memoria, prenotazione)
 include/Peacock/SystemMemory.hpp    MemTotal e MemAvailable da /proc/meminfo
-include/Peacock/RunRegistry.hpp     registro dei tentativi, ammissione idempotente
-include/Peacock/Identity.hpp        chiave dell'agente e prova di possesso per l'enrollment
 include/Peacock/Trust.hpp           registro di fiducia del centrale (agenti, chiavi, revoche)
+src/*.cpp                           implementazioni della libreria peacock_core
 src/agent/main.cpp                  agente HTTPS
+src/agent/EventSender.cpp           invio degli eventi al centrale: un thread, batch e riprese
 src/agent/Identity.cpp              creazione della chiave e enrollment con il centrale
 src/central/main.cpp                ricevitore degli eventi (mutual TLS, /enroll, /allow, /revoke, /events)
 src/central/Trust.cpp               registro di fiducia su TK4CPP::DB e verificatore JWT
+src/dispatch/main.cpp               peacock_dispatch: client a riga di comando
+src/dispatch/AgentClient.cpp        chiamate HTTPS dal client verso l'agente
 src/wrapper/main.cpp                wrapper distaccato che possiede il job
-tests/                              test unitari (harness minimale), smoke test del wrapper e test di integrazione:
-                                    agent_late_start, agent_responsive, agent_e2e, agent_cancel_early,
-                                    agent_launch_backlog, agent_late_wrapper_restart, agent_events,
-                                    agent_mtls, agent_trust, dispatch_mtls (script .sh)
-docs/                               documenti di design e formato dei file
+tests/                              test unitari (harness minimale): event_log, run_registry, attempt_recovery,
+                                    job_spec, queue, event_journal; smoke test del wrapper (wrapper_smoke.sh);
+                                    test di integrazione (script .sh): agent_late_start, agent_responsive, agent_e2e,
+                                    agent_cancel_early, agent_launch_backlog, agent_late_wrapper_restart, agent_events,
+                                    agent_mtls, agent_trust, dispatch_mtls
+docs/                               documenti di design, formato dei file, specifica della macchina a stati
 3rdParty/cpp-httplib                submodule, tag v0.70.0
 3rdParty/tk4cpp                     submodule TK4CPP (non modificare)
 ```
