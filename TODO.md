@@ -51,7 +51,7 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [x] Modulo `Zip`: usa libzip (`find_package(libzip 1.11)` o vendored), non miniz. Il riferimento a miniz nelle note precedenti è errato.
 - [ ] Modulo `Zip`: testare zip64 con un file da 5 GB.
 - [ ] Modulo `JSON`: scegliere il backend per la serializzazione dei messaggi (JSONCPP, PICOJSON o NLOHMANN). Nota: con PICOJSON il modulo JWT non può coesistere nello stesso binario senza `PICOJSON_USE_INT64` coerente; oggi JWT non usa più picojson.
-- [ ] Difetto in `TK4CPP::Process` (`start_detached`, `ProcessPosix.cpp`): il figlio prima di `exec` eredita il capo di scrittura della pipe `gate` e gli handler di segnale dell'agente. Se l'agente muore tra la `fork` e la scrittura del byte `g`, il figlio resta bloccato e ignora `SIGTERM`. Emerso con ASan su `agent_late_wrapper_restart`, che si blocca e lascia un processo orfano. Da correggere nel submodule, che qui non si modifica.
+- [x] Chiuso in TK4CPP `b0393e2` (PR #2 più il branch `fix/start-detached-sigpipe-guard`, mergiato in `main`): il figlio chiude il capo di scrittura della pipe `gate`, e la scrittura del byte `g` è protetta da SIGPIPE. Regressione verificata da `process_tests` (54 test, 0 check falliti, 4 skipped). Il difetto era: il figlio prima di `exec` eredita il capo di scrittura della pipe `gate` e gli handler di segnale dell'agente. Se l'agente muore tra la `fork` e la scrittura del byte `g`, il figlio resta bloccato e ignora `SIGTERM`. Emerso con ASan su `agent_late_wrapper_restart`, che si blocca e lascia un processo orfano.
 
 ## Dispatcher
 
@@ -136,7 +136,7 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [ ] README allineato a ogni merge: oggi descrive ancora la 0.1.0 e non l'agente attuale.
 - [ ] CHANGELOG e tag di release.
 
-## Identità e revoca (ramo `feature/identity-trust`)
+## Identità e revoca (in `main`, da `18cfbfb`)
 
 - [x] Chiave per agente: `peacock::AgentIdentity` crea `agent.key` (Ed25519, PKCS8, 0600) una sola volta in `--identity-dir`; non sovrascrive una chiave esistente.
 - [x] Enrollment: l'agente invia la chiave pubblica e una prova di possesso (token firmato con la chiave privata). Il centrale risponde 201 (registrata), 200 (già registrata con la stessa chiave), 403 (non ancora consentito dall'operatore: l'agente riprova ogni 2 s per 10 min), 409 (chiave diversa o agente revocato), 400 (prova o chiave non valida).
@@ -148,4 +148,8 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [ ] File di configurazione per il centrale e per l'agente (formato non ancora deciso: TOML, INI o JSON). Oggi tutto è via flag.
 - [ ] Limite noto della modalità `jti`: un token revocato non ferma un agente che continua a emetterne di nuovi. Per bloccare un agente serve `kid`.
 - [ ] Un agente revocato riceve 401 su `/events` e riprova all'infinito con il backoff del sender. Manca un codice di uscita o uno stato dedicato.
-- [ ] Il centrale rifiuta `/events` senza token (401). Gli script di test vecchi che non registrano l'agente vanno aggiornati (già fatto per `agent_events.sh`).
+- [x] Il centrale rifiuta `/events` senza token (401). Gli script di test vecchi che non registrano l'agente sono stati aggiornati (`agent_events.sh`).
+- [x] Submodule TK4CPP allineato a `b0393e2` (JWT con traits nlohmann, SIGPIPE guard in `start_detached`); `ctest` 17/17.
+- [ ] Verifica ASan + UBSan e ThreadSanitizer dei nuovi file (`Identity.cpp`, `Trust.cpp`, `central/main.cpp`): non eseguita su questo ramo.
+- [ ] Il server dell'agente parte prima dell'enrollment: le richieste di start arrivano anche mentre l'agente aspetta il consenso dell'operatore. Decidere se rifiutarle (`503`) fino all'enrollment o accettarle e tenere gli eventi in coda, come oggi.
+- [ ] Il centrale logga il `jti` dei token accettati su stderr. Serve un formato stabile o un log strutturato per l'operatore che deve revocare un token.
