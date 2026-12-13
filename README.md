@@ -8,9 +8,9 @@ Dispatcher centrale per l'esecuzione di run su più macchine di lavoro, scritto 
 
 Il progetto è nella fase di prototipo. Sul singolo nodo sono implementati l'agente, la
 persistenza dello stato dei run e il lancio dei job tramite un wrapper distaccato. Il centrale
-(`peacock_central`) è per ora un ricevitore: registra gli agenti con la loro chiave pubblica,
-riceve gli eventi autenticati con un token e mantiene le revoche in un database. La coda dei run
-e la macchina a stati del dispatcher non sono ancora implementate.
+(`peacock_central`) riceve gli eventi e tiene la coda dei run: registra gli agenti con la loro chiave pubblica,
+riceve gli eventi autenticati con un token e mantiene le revoche in un database. Il centrale invia i run a un agente, che non ha più una coda propria: se non ha capacità risponde `503`.
+Non ancora implementati: più agenti, capacità per polling, retry e la macchina a stati del dispatcher.
 
 Componenti presenti:
 
@@ -37,19 +37,28 @@ Componenti presenti:
   - `POST /allow` e `POST /revoke` — solo l'operatore, con `Authorization: Bearer` e il token letto da
     `--admin-token-file`. Gli agenti non ricevono questo token;
   - `POST /events` — eventi dell'agente, con `Authorization: Bearer <token>` (`401` se manca o non è valido);
-  - `GET /health`.
+  - `GET /health`;
+  - `POST /runs` — invia un run con il template (`{"template":{"name","version"},"options","inputArgs"}`).
+    Richiede `X-Submission-Id` (1–64 caratteri `[A-Za-z0-9_-]`) e il token dell'operatore: `202` creato,
+    `200` già esistente per lo stesso id, `409` stesso id con un altro job, `400` richiesta non valida;
+  - `GET /runs/{runId}` — stato del run e dei suoi tentativi (operatore; `404` se non esiste);
+  - `POST /runs/{runId}/cancel` — operatore: `200` se il run era in coda (annullato senza toccare l'agente),
+    `202` se è già stato inviato e l'annullamento è in corso, `409` se è finito, `404` se non esiste.
+  Un ciclo di dispatch ogni `--dispatch-ms` manda i run in coda all'agente indicato con `--agent`, riprova
+  le ammissioni non confermate con lo stesso `attemptId` (`<runId>-a<n>`) e inoltra gli annullamenti.
   La revoca è `kid` (default: si rimuove la chiave dell'agente, quindi tutti i suoi token smettono di valere)
   oppure `jti` (si rifiuta un singolo token per identificatore fino alla scadenza). La modalità è salvata nel
   database `--db` (SQLite): un database creato in una modalità viene rifiutato nell'altra.
-- `peacock_dispatch` — client a riga di comando verso un agente, con mutual TLS: `health`, `runs`, `start`, `cancel`.
+- `peacock_dispatch` — client a riga di comando con mutual TLS. Con `--central` (e `--token-file`): `submit`, `status`,
+  `cancel` sui run. Con `--agent`, per diagnosi: `health`, `runs`.
 - `peacock_agent` — agente HTTPS che ascolta solo su `127.0.0.1`:
   - `GET /health` → `UP`, oppure `DRAINING` per 2 s dopo SIGINT/SIGTERM;
-  - `POST /runs/{attemptId}/start` → valida il body, ammette il tentativo in modo idempotente
-    e lo mette in coda in stato `QUEUED`. Risposta `202` alla prima ammissione, `200` alle
-    successive (il job non viene rimesso in coda). Un job che non può mai entrare in memoria
-    (`ramMb` oltre la capacità utile) è rifiutato con `400`. Il lancio avviene dalla coda, vedi sotto;
-    se il job non risulta avviato entro 5 s, il tentativo passa a `START_FAIL` e, se il wrapper arriva
-    in ritardo, il job viene terminato;
+  - `POST /runs/{attemptId}/start` → body con la specifica già espansa (`{"command","args","workdir","ramMb","priority"}`,
+    prodotta dal centrale). Ammette il tentativo in modo idempotente solo se può partire subito: `202` alla prima
+    ammissione, `200` alle successive, `503` con `NO_CAPACITY` se non c'è slot o memoria (non si crea nulla e il
+    centrale riprova), `400` se la specifica non è valida (anche `ramMb` oltre la capacità utile). Il lancio avviene
+    al ciclo successivo del monitor; se il job non risulta avviato entro 5 s, il tentativo passa a `START_FAIL` e, se
+    il wrapper arriva in ritardo, il job viene terminato;
   - `POST /runs/{attemptId}/cancel` → un job `QUEUED` passa a `CANCELLED` senza mai essere lanciato
     (`200`). Un job in stato `ACCEPTED` o `RUNNING` viene annullato: scrive il
     marcatore `cancel_requested`, il wrapper termina il job e lo stato diventa `TERMINATED` con
@@ -61,13 +70,14 @@ Componenti presenti:
 
 ### Forma della richiesta di start
 
-Una sola forma è accettata: il riferimento a un template.
+Il centrale riceve dall'operatore il riferimento a un template e lo espande; l'agente riceve solo la
+specifica espansa, senza template. Il riferimento ha questa forma:
 
 ```json
 {"template": {"name": "sim", "version": "1", "options": {"mesh": "fine"}, "inputArgs": ["in.dat"]}}
 ```
 
-Il template è il file `<templates-dir>/<name>/<version>.json`, scritto dall'operatore. Sono
+Il template è il file `<templates-dir>/<name>/<version>.json` del centrale, scritto dall'operatore. Sono
 ammessi i membri `command`, `args`, `workdir` (opzionale, assoluto), `options` (valori di default)
 e `allowInputArgs` (booleano, default `false`). Nessun altro membro è accettato.
 
@@ -86,7 +96,8 @@ Regole, pensate per impedire di sottomettere comandi non previsti:
   fa rifiutare il template. Il valore inserito non viene riletto, quindi può contenere graffe.
 
 Il `workdir` assente nel template significa la cartella del tentativo. Una richiesta con membri
-sconosciuti, un template inesistente o una regola violata danno `400`, senza lasciare alcun lock.
+sconosciuti, un template inesistente o una regola violata danno `400`, senza lasciare alcun lock (sul
+centrale, `POST /runs`; l'agente risponde `400` a una specifica non valida).
 
 I file scritti per ogni tentativo sono in `<runs-dir>/<attemptId>/`:
 
@@ -108,38 +119,34 @@ Limiti noti:
 - Il cancel su un job appena ammesso, prima che il wrapper registri `identity`, è accettato (`202`); il
   job viene avviato e subito terminato. Lo copre `tests/agent_cancel_early.sh`.
 - I lanci sono sequenziali nel thread monitor, scelta voluta: un job che non parte tiene il monitor
-  fino a 5 s, e il job in coda dietro di lui parte con quel ritardo. Misurato con `tests/agent_launch_backlog.sh`:
+  fino a 5 s, e il job in coda dietro di lui parte con quel ritardo. Misurato prima della fase A con
+  `tests/agent_launch_backlog.sh` (oggi `tests/agent_failed_launch.sh`):
   5,6–5,7 s dall'invio del job valido. Il controllo necessario è che il tentativo fallito liberi lo slot
   (`START_FAIL` non occupa capacità; un mutante che la conta blocca la coda, e il test lo rileva).
   Il lock della coda non viene più tenuto durante i lanci, quindi `/cancel` e `/start` restano rapidi
   (`tests/agent_responsive.sh`).
-- Coda: vedi la sezione successiva. La coda è in memoria solo per il calcolo; il suo stato è nei file,
-  quindi sopravvive a un riavvio dell'agente.
+- Il tentativo ammesso resta in `QUEUED` solo fino al ciclo di lancio successivo; il suo stato è nei file,
+  quindi sopravvive a un riavvio dell'agente. Vedi la sezione successiva.
 
 ### Coda e scheduling
 
-Un job ammesso entra in `QUEUED` con il file `attempt.json` (comando, argomenti, `workdir`, `ramMb`,
-`priority`, istante di ammissione). Il monitor, ogni `--poll-ms`, lancia i job che lo scheduler sceglie
-(`src/Scheduler.cpp`, funzione pura `selectDispatch`). La scelta e il passaggio a `ACCEPTED` avvengono
-sotto il lock della coda; i lanci dei wrapper avvengono dopo averlo rilasciato:
+La coda dei run è sul centrale (fase A: `src/central/RunStore.cpp`, tabelle `runs` e `attempts` nel database
+`--runs-db`). L'ordine di invio è priorità decrescente, poi ordine di sottomissione. Un run passa a `DISPATCHED`
+quando il centrale apre il tentativo `<runId>-a<n>` verso l'agente; se l'agente risponde `503 NO_CAPACITY` il
+tentativo è chiuso come `REFUSED` e il run torna `QUEUED`. Un lancio fallito (`START_FAIL`) rimette il run in coda
+fino a `--max-start-failures` tentativi (default 3), poi `INFRA`.
 
-- punteggio = `priority` del template + minuti di attesa / `--aging-minutes` (default 10): un job che
-  aspetta guadagna un punto ogni 10 minuti e non può essere superato per sempre da lavoro più recente;
-- a parità di punteggio vince chi è stato ammesso prima;
-- slot: al massimo `--max-jobs` job occupati (`ACCEPTED`, `RUNNING`, `NOT_CONFIRMED`); default il numero di thread;
-- memoria: `MemAvailable` − margine − somma di `ramMb` dei job occupati; margine = max(10% del totale, 1 GiB).
-  Il calcolo è prudente, perché conta per intero la stima anche dove il kernel ne ha già contato una parte;
-- backfill: un job che non entra viene saltato e i successivi più piccoli possono partire;
-- prenotazione: un job bloccato da più di `--reserve-after-minutes` (default 30) blocca la coda finché
-  non entra. Senza questa regola un job grande potrebbe non partire mai.
+Non ancora sul centrale, previsti nelle fasi successive: invecchiamento della priorità, backfill, prenotazione
+dei job grandi, scelta tra più agenti. Lo scheduler dell'agente (`src/Scheduler.cpp`, con i test `queue`) resta
+nel codice, ma con l'ammissione solo-se-parte la coda dell'agente non accumula più job.
 
-I valori di default sono ragionevoli ma non misurati: vanno calibrati su carico reale.
-`ramMb` è una stima dichiarata dal template; l'agente non la verifica a runtime.
+I valori di default sono ragionevoli ma non misurati. `ramMb` è una stima dichiarata dal template; l'agente non la
+verifica a runtime.
 
 - Gli eventi dell'agente vanno al centrale (`--central`), con chiave dell'agente generata al primo avvio
   in `--identity-dir` e registrata con l'enrollment; il server HTTP dell'agente parte prima dell'enrollment,
   quindi `/health` risponde anche mentre l'agente aspetta che l'operatore lo consenta.
-- Coda, stati dei run e lancio dal centrale non sono ancora implementati.
+- Lancio dal centrale: implementato in fase A, con un solo agente. Multi-agente, capacità per polling e retry: fasi B e C.
 - Il design completo è in `docs/Peacock-riepilogo-decisioni.md`; le voci aperte sono in `TODO.md`.
 - La specifica della macchina a stati del tentativo è in `docs/Peacock-macchina-a-stati.md` (bozza, in attesa di approvazione).
 
@@ -191,13 +198,13 @@ dell'agente). Un client senza certificato firmato da quel CA viene rifiutato nel
 
 ```sh
 ./build/peacock_agent 8080 --cert cert.pem --key key.pem --client-ca client-ca.pem \
-    [--runs-dir peacock-runs] [--templates-dir peacock-templates] \
+    [--runs-dir peacock-runs] \
     [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] \
     [--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M]
 curl --cacert cert.pem --cert client.pem --key client-key.pem https://127.0.0.1:8080/health
 curl --cacert cert.pem --cert client.pem --key client-key.pem -X POST https://127.0.0.1:8080/runs/att-1/start \
      -H 'Content-Type: application/json' \
-     -d '{"template":{"name":"echo","version":"1","options":{"greeting":"ciao"}}}'   # 202, poi 200
+     -d '{"command":"/bin/echo","args":["ciao"],"ramMb":100}'   # 202, poi 200; 503 NO_CAPACITY se non c'è spazio
 curl --cacert cert.pem --cert client.pem --key client-key.pem -X POST https://127.0.0.1:8080/runs/att-1/cancel  # 202 se in corso
 ```
 
@@ -205,10 +212,22 @@ Ricevitore degli eventi (porta predefinita 9443). Il token dell'operatore è un 
 
 ```sh
 ./build/peacock_central 9443 --cert central.pem --key central-key.pem --client-ca client-ca.pem \
-    --admin-token-file admin.token --db trust.db [--revocation kid|jti] [--journal-dir peacock-journal]
+    --admin-token-file admin.token --db trust.db [--revocation kid|jti] [--journal-dir peacock-journal] \
+    [--runs-db peacock-runs.db] [--templates-dir peacock-templates] \
+    [--agent-id node-a --agent 127.0.0.1:8080 --agent-ca cert.pem --agent-cert central-client.pem \
+     --agent-key central-client-key.pem] [--dispatch-ms 1000] [--max-start-failures 3]
 # l'operatore consente un agente (409/403 finché non lo fa):
 curl --cacert central.pem --cert operator.pem --key operator-key.pem -X POST https://127.0.0.1:9443/allow \
      -H "Authorization: Bearer $(cat admin.token)" -H 'Content-Type: application/json' -d '{"agentId":"node-a"}'
+```
+
+Il centrale invia i run all'agente con il certificato `--agent-cert`, che il CA passato all'agente con `--client-ca`
+deve accettare. Il template è `<templates-dir>/<name>/<version>.json`, letto dal centrale. Esempio di sottomissione
+(l'id di sottomissione rende ripetibile il comando; vedi la sezione del dispatcher):
+
+```sh
+./build/peacock_dispatch --central 127.0.0.1:9443 --token-file admin.token --ca central.pem \
+    --cert operator.pem --key operator-key.pem submit sub-42 echo 1 --option 'greeting=ciao'
 ```
 
 Agente che riceve dal centrale (i certificati `--central-*` sono quelli del client verso il centrale):
@@ -224,18 +243,23 @@ Il certificato del server deve avere `127.0.0.1` come SAN per essere accettato d
 (`-addext "subjectAltName=IP:127.0.0.1"` con `openssl req -x509`). Il certificato del client deve essere
 firmato dal CA passato con `--client-ca` e avere `extendedKeyUsage = clientAuth`.
 
-Il client del dispatcher è `peacock_dispatch`. Parla con un agente su mutual TLS e ha quattro comandi
-(`health`, `runs`, `start`, `cancel`). Il corpo della risposta va su stdout. Codici di uscita: `0` risposta
-2xx, `1` risposta dell'agente non 2xx, `2` riga di comando non valida, `3` agente non raggiungibile o
-handshake TLS rifiutato (certificato del client non firmato dal CA dell'agente, o certificato del server
-non fidato):
+Il client del dispatcher è `peacock_dispatch`, con mutual TLS. Il corpo della risposta va su stdout. Codici di
+uscita: `0` risposta 2xx, `1` risposta non 2xx (il corpo va su stderr), `2` riga di comando non valida o token
+illeggibile, `3` server non raggiungibile o handshake TLS rifiutato (certificato del client non firmato dal CA del
+server, o certificato del server non fidato).
+
+Con `--central` (serve `--token-file` con il token dell'operatore):
 
 ```sh
-./build/peacock_dispatch --agent 127.0.0.1:8080 --ca cert.pem --cert client.pem --key client-key.pem health
-./build/peacock_dispatch --agent 127.0.0.1:8080 --ca cert.pem --cert client.pem --key client-key.pem \
-    start att-2 echo 1 --option 'greeting=ciao "mondo"' --input 'file.txt'
-./build/peacock_dispatch --agent 127.0.0.1:8080 --ca cert.pem --cert client.pem --key client-key.pem cancel att-2
+./build/peacock_dispatch --central 127.0.0.1:9443 --token-file admin.token --ca central.pem \
+    --cert operator.pem --key operator-key.pem submit sub-42 echo 1 --option 'greeting=ciao "mondo"' --input 'file.txt'
+./build/peacock_dispatch --central 127.0.0.1:9443 --token-file admin.token --ca central.pem \
+    --cert operator.pem --key operator-key.pem status run-<id>
+./build/peacock_dispatch --central 127.0.0.1:9443 --token-file admin.token --ca central.pem \
+    --cert operator.pem --key operator-key.pem cancel run-<id>
 ```
+
+Con `--agent`, per diagnosi, senza token: `health` e `runs`.
 
 ## Verifiche eseguite
 
@@ -251,7 +275,8 @@ del 12 dicembre 2026, sul ramo `fix/agent-launch-durability` (commit `2a3ffed`),
 | Stato corrente, 12 dicembre 2026, `fix/agent-launch-durability` (`2a3ffed`) | GCC 13.3, Debug, `-Werror`: `ctest` 12/12 passati, con `agent_late_start`, `agent_responsive`, `agent_e2e`, `agent_cancel_early`, `agent_launch_backlog` e `agent_late_wrapper_restart`; `attempt_recovery`: 71 controlli, 0 falliti; GCC 13.3 con ASan + UBSan: `ctest` 12/12 passati, nessun report. `agent_e2e` è stato verificato anche su una copia senza il limite di slot: 7 controlli falliscono, come atteso. Il conteggio dei controlli delle suite unitarie non è rieseguito in questa riga |
 | Stato corrente, 13 dicembre 2026, ramo `docs/macchina-a-stati` su `main` (`1823520`), TK4CPP `b0393e2`, GCC 13.3, Debug, `-Werror`, Ninja (eseguito per questa riga) | build OK senza warning; `ctest` 17/17 passati: sei test unitari (`event_log`, `run_registry`, `attempt_recovery`, `job_spec`, `queue`, `event_journal`), `wrapper_smoke` e dieci test di integrazione (`agent_late_start`, `agent_responsive`, `agent_e2e`, `agent_cancel_early`, `agent_launch_backlog`, `agent_late_wrapper_restart`, `agent_mtls`, `agent_events`, `agent_trust`, `dispatch_mtls`). ASan, UBSan e ThreadSanitizer non rieseguiti su questo ramo |
 | 13 dicembre 2026, `main` (`e1f19c3`), TK4CPP `b0393e2`, GCC 13.3, Debug, Ninja | build OK; `ctest` 17/17 passati, compresi `agent_events` (agente reale, enrollment e token su `/events`, consegna con risposte perse e riavvii), `agent_trust` (enrollment, token falsi → `401`, revoca `kid` e `jti` che sopravvive ai riavvii, DB con modalità diversa rifiutato) e `dispatch_mtls`. Non rieseguiti ASan e ThreadSanitizer su questo ramo |
-| Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL` (versione precedente alla coda: con la coda la risposta è `202` e il fallimento compare come `START_FAIL`, vedi `tests/agent_launch_backlog.sh`); retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
+| 13 dicembre 2026, ramo `feat/coda-centrale-fase-a` (da `main` `3bb2be6`), TK4CPP `b0393e2`, GCC 13.3, Debug, `-Werror`, Ninja (eseguito per questa riga) | build OK senza warning; `ctest` 19/19 passati, con i nuovi `run_store` (47 controlli, 0 falliti), `central_runs` (sottomissione idempotente e conflitto `409`; con un solo slot il secondo run riceve `503 NO_CAPACITY`, resta in coda e parte quando il primo finisce; annullamento in coda e in esecuzione; riavvio del centrale con stati conservati; `404` e `409`), `agent_failed_launch` e `dispatch_mtls` riscritto per il client. ASan, UBSan e ThreadSanitizer non rieseguiti su questo ramo |
+| Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL` (versione precedente alla coda: con la coda la risposta è `202` e il fallimento compare come `START_FAIL`, file poi rinominato in `tests/agent_failed_launch.sh`); retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 | Coda, unit (`queue`) | selezione per punteggio, FIFO a parità, slot, backfill, prenotazione, invecchiamento, contabilità della memoria, parsing di `/proc/meminfo`, round-trip di `attempt.json` |
 | Clang 19, libstdc++, Debug, `-Werror` (verificato il 12 dicembre 2026) | build OK; `ctest` 12/12 passati; ASan + UBSan: `ctest` 12/12, nessun report; ThreadSanitizer: `ctest` 12/12, nessun report |
 | Clang 18, libstdc++ o libc++ 18 | non compila: con libstdc++ 13 `std::expected` è disabilitato (`__cpp_concepts` 201907); con libc++ 18 manca `std::stop_token`, usato da `TK4CPP::Process` |
@@ -285,12 +310,14 @@ src/central/main.cpp                ricevitore degli eventi (mutual TLS, /enroll
 src/central/Trust.cpp               registro di fiducia su TK4CPP::DB e verificatore JWT
 src/dispatch/main.cpp               peacock_dispatch: client a riga di comando
 src/dispatch/AgentClient.cpp        chiamate HTTPS dal client verso l'agente
+include/Peacock/RunStore.hpp         registro dei run e dei tentativi del centrale (fase A)
+src/central/RunStore.cpp             registro su SQLite: run, tentativi, transizioni
 src/wrapper/main.cpp                wrapper distaccato che possiede il job
 tests/                              test unitari (harness minimale): event_log, run_registry, attempt_recovery,
-                                    job_spec, queue, event_journal; smoke test del wrapper (wrapper_smoke.sh);
+                                    job_spec, queue, event_journal, run_store; smoke test del wrapper (wrapper_smoke.sh);
                                     test di integrazione (script .sh): agent_late_start, agent_responsive, agent_e2e,
-                                    agent_cancel_early, agent_launch_backlog, agent_late_wrapper_restart, agent_events,
-                                    agent_mtls, agent_trust, dispatch_mtls
+                                    agent_cancel_early, agent_failed_launch, agent_late_wrapper_restart, agent_events,
+                                    agent_mtls, agent_trust, central_runs, dispatch_mtls
 docs/                               documenti di design, formato dei file, specifica della macchina a stati
 3rdParty/cpp-httplib                submodule, tag v0.70.0
 3rdParty/tk4cpp                     submodule TK4CPP (non modificare)

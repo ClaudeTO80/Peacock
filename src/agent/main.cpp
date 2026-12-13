@@ -97,7 +97,6 @@ struct Options {
     std::string keyPath;       ///< PEM private key; required.
     std::string clientCaPath;  ///< PEM CA that signs the client certificates; required (mutual TLS).
     std::string runsDir = "peacock-runs";  ///< Root of the per-attempt run registry.
-    std::string templatesDir = "peacock-templates";  ///< Root of the job templates.
     long orphanTimeoutSeconds = 60;        ///< Age after which a stateless start lock is ORPHANED_START.
     long pollMilliseconds = 1000;          ///< Interval of the background state monitor.
     std::size_t maxJobs = defaultMaxJobs();  ///< Concurrency limit: jobs launched and not yet finished.
@@ -145,7 +144,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
     bool portSeen = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--cert" || arg == "--key" || arg == "--client-ca" || arg == "--runs-dir" || arg == "--templates-dir" ||
+        if (arg == "--cert" || arg == "--key" || arg == "--client-ca" || arg == "--runs-dir" ||
             arg == "--orphan-timeout" || arg == "--poll-ms" || arg == "--max-jobs" ||
             arg == "--aging-minutes" || arg == "--reserve-after-minutes" || arg == "--central" ||
             arg == "--central-ca" || arg == "--central-cert" || arg == "--central-key" || arg == "--identity-dir" ||
@@ -176,8 +175,6 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.eventsFile = value;
             } else if (arg == "--runs-dir") {
                 out.runsDir = value;
-            } else if (arg == "--templates-dir") {
-                out.templatesDir = value;
             } else {
                 char* end = nullptr;
                 const long number = std::strtol(value.c_str(), &end, 10);
@@ -385,6 +382,56 @@ struct PendingLaunch {
 };
 
 /**
+ * @brief Whether an attempt with this identifier is already known to the registry, in any state.
+ */
+bool attemptExists(peacock::RunRegistry& registry, const std::string& attemptId) {
+    const auto runs = registry.list();
+    if (!runs) {
+        return false;
+    }
+    for (const auto& run : *runs) {
+        if (run.attemptId == attemptId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief Whether a new job needing @p ramMb can start now: a free slot, and memory left after the margin and the
+ *        attempts already occupying a slot.
+ * @details Caller holds g_queueMutex. Attempts in QUEUED are counted too: they are admitted and launched by the
+ *          monitor within one poll, so they hold their place. The estimate is the same one the scheduler uses.
+ * @return true if it fits, false if not, or an error if memory or the registry cannot be read.
+ */
+std::expected<bool, std::string> admissionFits(peacock::RunRegistry& registry, const Options& options,
+                                               std::int64_t ramMb) {
+    const auto runs = registry.list();
+    if (!runs) {
+        return std::unexpected(runs.error().message);
+    }
+    const auto memory = peacock::readMemoryInfo();
+    if (!memory) {
+        return std::unexpected(memory.error());
+    }
+    std::size_t occupiedJobs = 0;
+    std::int64_t occupiedMb = 0;
+    for (const auto& run : *runs) {
+        const bool occupies = run.state == "QUEUED" || occupiesSlot(run.state);
+        if (!occupies) {
+            continue;
+        }
+        ++occupiedJobs;
+        const auto spec = loadAttemptSpec(std::filesystem::path(options.runsDir) / run.attemptId);
+        if (spec) {
+            occupiedMb += spec->job.ramMb;
+        }
+    }
+    const std::int64_t freeMb = memory->availableMb - peacock::memoryMarginMb(memory->totalMb) - occupiedMb;
+    return occupiedJobs < options.maxJobs && freeMb >= ramMb;
+}
+
+/**
  * @brief Chooses the queued jobs to launch now and marks them ACCEPTED.
  * @details Caller holds g_queueMutex. Only the choice and the state change happen here. The launches
  *          run afterwards, without the lock, so that admission and cancel are never kept waiting for a
@@ -551,7 +598,7 @@ int main(int argc, char** argv) {
     if (!parseArgs(argc, argv, options)) {
         std::fprintf(stderr,
                      "usage: %s [port] --cert CERT.pem --key KEY.pem --client-ca CA.pem [--runs-dir DIR] "
-                     "[--templates-dir DIR] [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] "
+                     "[--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] "
                      "[--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M] "
                      "[--central HOST:PORT --central-ca CA.pem --central-cert CERT.pem --central-key KEY.pem "
                      "--agent-id ID] [--identity-dir DIR] [--events-file FILE] "
@@ -726,7 +773,7 @@ int main(int argc, char** argv) {
         const std::string attemptId = req.matches[1];
 
         // The body is validated before admission, so a rejected request leaves no lock behind.
-        const auto spec = peacock::parseJobRequest(req.body, options.templatesDir);
+        const auto spec = peacock::parseDispatchSpec(req.body);
         if (!spec) {
             res.status = 400;
             res.set_content(errorBody(spec.error().message), "application/json");
@@ -752,6 +799,22 @@ int main(int argc, char** argv) {
         }
 
         std::lock_guard<std::mutex> lock(g_queueMutex);
+        // No queue on the agent: a new attempt is admitted only if it can start now. A repeated request for
+        // an attempt that already exists is not a new admission, so it skips the check and gets the stored state.
+        const auto known = attemptExists(registry, attemptId);
+        if (!known) {
+            const auto fits = admissionFits(registry, options, spec->ramMb);
+            if (!fits) {
+                res.status = 500;
+                res.set_content(errorBody("cannot read capacity: " + fits.error()), "application/json");
+                return;
+            }
+            if (!*fits) {
+                res.status = 503;
+                res.set_content(R"({"error":"no capacity now","reason":"NO_CAPACITY"})", "application/json");
+                return;
+            }
+        }
         const auto result = registry.start(attemptId);
         if (!result) {
             const bool invalid =

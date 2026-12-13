@@ -111,7 +111,7 @@ stop_central() {
 
 start_agent() {
     "$TMP/bin/peacock_agent" "$AGENT_PORT" --cert "$TMP/agent.pem" --key "$TMP/agent-key.pem" \
-        --client-ca "$TMP/ca.pem" --runs-dir "$TMP/runs" --templates-dir "$TMP/templates" \
+        --client-ca "$TMP/ca.pem" --runs-dir "$TMP/runs" \
         --poll-ms 200 --max-jobs 2 --central "127.0.0.1:$CENTRAL_PORT" \
         --central-ca "$TMP/central.pem" --central-cert "$TMP/client.pem" --central-key "$TMP/client-key.pem" \
         --agent-id node-a --identity-dir "$TMP/identity" --events-file "$EVENTS" >>"$TMP/agent.log" 2>&1 &
@@ -132,7 +132,7 @@ allow_agent() {
 api_start() {
     # shellcheck disable=SC2086
     curl -s -o "$TMP/body" -w '%{http_code}' $OPERATOR_ARGS -X POST "$AGENT_BASE/runs/$1/start" \
-        -H 'Content-Type: application/json' -d '{"template":{"name":"sleep","version":"1"}}'
+        -H 'Content-Type: application/json' -d "$(cat "$TMP/templates/sleep/1.json")"
 }
 
 # Waits until the journal holds the given state for the given run.

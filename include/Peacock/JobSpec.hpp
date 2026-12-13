@@ -55,4 +55,23 @@ struct JobSpecError {
  */
 std::expected<JobSpec, JobSpecError> parseJobRequest(std::string_view body, const std::filesystem::path& templatesDir);
 
+/**
+ * @brief Parses the body of the agent's start request: an already expanded job.
+ * @details The central dispatcher expands the template and sends the result, so the agent never reads a
+ *          template. The body is `{"command": "...", "args": [...], "workdir": "...", "ramMb": N, "priority": N}`:
+ *          `command` and `ramMb` are required, `args` defaults to empty, `workdir` to the attempt directory
+ *          (empty), `priority` to 0. Unknown members are rejected. The same limits as a template apply:
+ *          `ramMb` in 1..1 TiB, `priority` in -1000..1000, `workdir` absolute when given.
+ * @param body Request body as received.
+ * @return The job, or the reason it was rejected.
+ */
+std::expected<JobSpec, JobSpecError> parseDispatchSpec(std::string_view body);
+
+/**
+ * @brief Serializes a job as the body of the agent's start request (see parseDispatchSpec()).
+ * @param job Job to send.
+ * @return The JSON text.
+ */
+std::string serializeDispatchSpec(const JobSpec& job);
+
 }  // namespace peacock

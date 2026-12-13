@@ -65,7 +65,7 @@ TLS_ARGS="--cacert $TMP/cert.pem --cert $TMP/client.pem --key $TMP/client-key.pe
 
 PORT=$((20000 + $$ % 20000))
 "$TMP/bin/peacock_agent" "$PORT" --cert "$TMP/cert.pem" --key "$TMP/key.pem" --client-ca "$TMP/client.pem" \
-    --runs-dir "$TMP/runs" --templates-dir "$TMP/templates" --poll-ms 200 \
+    --runs-dir "$TMP/runs" --poll-ms 200 \
     >"$TMP/agent.log" 2>&1 &
 AGENT_PID=$!
 
@@ -84,7 +84,7 @@ if [ "$ready" -ne 1 ]; then
 fi
 
 response=$(curl -s $TLS_ARGS -X POST "$base/runs/late-1/start" \
-    -H 'Content-Type: application/json' -d '{"template":{"name":"sleep","version":"1"}}')
+    -H 'Content-Type: application/json' -d "$(cat "$TMP/templates/sleep/1.json")")
 case "$response" in
     *'"state":"QUEUED"'*) ;;
     *) fail "start was not queued: $response" ;;

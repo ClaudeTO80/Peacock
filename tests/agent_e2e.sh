@@ -72,7 +72,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP/key.pem" -out "$TMP/cert
 
 start_agent() {
     "$TMP/bin/peacock_agent" "$PORT" --cert "$TMP/cert.pem" --key "$TMP/key.pem" --client-ca "$TMP/client.pem" \
-        --runs-dir "$TMP/runs" --templates-dir "$TMP/templates" --poll-ms 200 --max-jobs 1 \
+        --runs-dir "$TMP/runs" --poll-ms 200 --max-jobs 1 \
         >>"$TMP/agent.log" 2>&1 &
     AGENT_PID=$!
     for _ in $(seq 1 50); do
@@ -127,40 +127,38 @@ pid_alive() {
     [ -n "$1" ] && kill -0 "$1" 2>/dev/null
 }
 
-template_body='{"template":{"name":"sleep","version":"1"}}'
+template_body="$(cat "$TMP/templates/sleep/1.json")"
 
 start_agent || exit 1
 
-# 1. run-a takes the only slot; run-b and run-c queue behind it.
+# 1. run-a takes the only slot. The agent has no queue: run-b is refused now, not held.
 code=$(api POST /runs/run-a/start "$template_body")
 [ "$code" = "202" ] || fail "start run-a returned $code, expected 202"
 wait_state run-a RUNNING 50 || fail "run-a is '$(state_of run-a)', expected RUNNING"
 
 code=$(api POST /runs/run-b/start "$template_body")
-[ "$code" = "202" ] || fail "start run-b returned $code, expected 202"
-code=$(api POST /runs/run-c/start "$template_body")
-[ "$code" = "202" ] || fail "start run-c returned $code, expected 202"
-sleep 1
-[ "$(state_of run-b)" = "QUEUED" ] || fail "run-b is '$(state_of run-b)', expected QUEUED behind run-a"
-[ "$(state_of run-c)" = "QUEUED" ] || fail "run-c is '$(state_of run-c)', expected QUEUED behind run-a"
+[ "$code" = "503" ] || fail "start run-b returned $code, expected 503 while the only slot is taken"
+grep -q NO_CAPACITY "$TMP/body" || fail "503 body does not name NO_CAPACITY: $(cat "$TMP/body")"
+[ -e "$TMP/runs/run-b" ] && fail "run-b left a lock behind although it was refused"
 
-# 2. Cancelling a queued job closes it without launching it.
+# A repeat of run-a's request is not a new admission: it gets the stored state, even with the slot taken.
+code=$(api POST /runs/run-a/start "$template_body")
+[ "$code" = "200" ] || fail "repeat start of run-a returned $code, expected 200"
+
+# 2. A refused attempt does not exist, so it cannot be cancelled.
 code=$(api POST /runs/run-b/cancel)
-[ "$code" = "200" ] || fail "cancel of queued run-b returned $code, expected 200"
-[ "$(state_of run-b)" = "CANCELLED" ] || fail "run-b is '$(state_of run-b)', expected CANCELLED"
-[ -e "$TMP/runs/run-b/identity" ] && fail "run-b was launched although it was cancelled in the queue"
+[ "$code" = "404" ] || fail "cancel of refused run-b returned $code, expected 404"
 
-# 3. Restart with run-c still queued. run-a's wrapper keeps running detached.
+# 3. Restart while run-a runs. Its wrapper keeps running detached, and the slot is still taken.
 pid_a=$(job_pid run-a)
 stop_agent
 pid_alive "$pid_a" || fail "run-a job ended when the agent stopped; the wrapper must keep it"
 start_agent || exit 1
 wait_state run-a RUNNING 50 || fail "after restart run-a is '$(state_of run-a)', expected RUNNING"
-[ "$(state_of run-c)" = "QUEUED" ] || fail "after restart run-c is '$(state_of run-c)', expected QUEUED"
-sleep 1
-[ -e "$TMP/runs/run-c/identity" ] && fail "run-c launched while run-a still occupies the only slot"
+code=$(api POST /runs/run-c/start "$template_body")
+[ "$code" = "503" ] || fail "start run-c after restart returned $code, expected 503"
 
-# 4. Cancelling run-a ends it, a second cancel is refused, and run-c takes the freed slot.
+# 4. Cancelling run-a ends it, a second cancel is refused, and the freed slot admits run-c at once.
 code=$(api POST /runs/run-a/cancel)
 [ "$code" = "202" ] || fail "cancel of running run-a returned $code, expected 202"
 wait_state run-a TERMINATED 100 || fail "run-a is '$(state_of run-a)', expected TERMINATED"
@@ -171,6 +169,8 @@ pid_alive "$pid_a" && fail "run-a job $pid_a is still running after cancel"
 code=$(api POST /runs/run-a/cancel)
 [ "$code" = "409" ] || fail "second cancel of run-a returned $code, expected 409"
 
+code=$(api POST /runs/run-c/start "$template_body")
+[ "$code" = "202" ] || fail "start run-c after the slot was freed returned $code, expected 202"
 wait_state run-c RUNNING 100 || fail "run-c is '$(state_of run-c)', expected RUNNING once the slot is free"
 [ -e "$TMP/runs/run-c/identity" ] || fail "run-c was not launched after the slot was freed"
 

@@ -145,3 +145,29 @@ calibrare) è `UNREACHABLE`, e i suoi tentativi non si riassegnano finché non c
 - Trasferimento file (sezione 5 del design): i file di input e output restano un milestone separato.
 - Licenze: nessuna contabilità, come da design (sezione 7).
 - Autorizzazione per identità del client: resta una voce aperta in TODO.
+
+## 9. Note di implementazione della fase A
+
+Queste precisazioni nascono dall'implementazione e completano la specifica approvata; dove differiscono, vale questa sezione.
+
+- **Idempotenza della sottomissione.** `POST /runs` riceve l'id di sottomissione nell'header `X-Submission-Id`
+  (1–64 caratteri `[A-Za-z0-9_-]`), non nel body: il body resta la richiesta di template, così la stessa
+  richiesta si può ripetere senza cambiare il corpo. Stesso id e stesso job: `200` con il run esistente;
+  stesso id con un altro job: `409`; nuovo id: `202`. Tutte le rotte dei run richiedono il token dell'operatore.
+- **Numerazione dei tentativi.** Il tentativo è `<runId>-a<n>`, con `n` a partire da 1 per ogni run. Un tentativo
+  chiuso come `REFUSED` (503) o `REJECTED` (400) resta nel registro, e il run ne apre un altro con `n + 1`.
+- **Stato `QUEUED` sull'agente.** Sull'agente `QUEUED` è transitorio: il tentativo viene ammesso solo se può
+  partire, quindi il lancio avviene al ciclo successivo del monitor. Il centrale non vede `QUEUED` dell'agente:
+  vede solo `ACCEPTED`/`RUNNING`/`TERMINATED` e gli altri stati finali.
+- **503 contro 409.** `503 NO_CAPACITY` dell'agente significa "riprova più tardi": il tentativo non è mai esistito
+  sull'agente, il run torna `QUEUED`. `409` su `/start` significa un lock senza stato (`ORPHANED_START`): in questa
+  fase il centrale lo tratta come errore e riprova lo stesso `attemptId`; la chiusura di questo caso è la fase C.
+- **Cancel su un run mai ammesso.** Se l'agente risponde `404` a un cancel di un tentativo che il centrale
+  considera inviato, il tentativo è chiuso come `CANCELLED`: l'agente non manderà alcun evento per lui.
+- **Scheduling del centrale in fase A.** Ordine per priorità decrescente, poi per sottomissione. Non ancora:
+  invecchiamento, backfill, prenotazione. Sono previsti con la fase B, quando i candidati diventano più agenti.
+- **Esito del run.** Dopo `TERMINATED` il run è `TERMINATED` senza esito `SUCCEEDED`/`FAILED`: la mappa da
+  `exitcode` all'esito è la decisione P4 della macchina a stati, ancora aperta.
+- **Configurazione.** Il template è letto dal centrale (`--templates-dir`); l'agente non ha più `--templates-dir`.
+  L'agente è collegato con `--agent HOST:PORT --agent-id ID` e i certificati `--agent-ca`, `--agent-cert`,
+  `--agent-key`; `--dispatch-ms` (default 1000) e `--max-start-failures` (default 3).

@@ -73,7 +73,7 @@ base="https://127.0.0.1:$PORT"
 
 start_agent() {
     "$TMP/bin/peacock_agent" "$PORT" --cert "$TMP/cert.pem" --key "$TMP/key.pem" --client-ca "$TMP/client.pem" \
-        --runs-dir "$TMP/runs" --templates-dir "$TMP/templates" --poll-ms 200 \
+        --runs-dir "$TMP/runs" --poll-ms 200 \
         >>"$TMP/agent.log" 2>&1 &
     AGENT_PID=$!
     for _ in $(seq 1 50); do
@@ -92,7 +92,7 @@ state_of() {
 
 start_agent || { KEEP=1; exit 1; }
 curl -s -o /dev/null $TLS_ARGS -X POST "$base/runs/late-1/start" \
-    -H 'Content-Type: application/json' -d '{"template":{"name":"sleep","version":"1"}}'
+    -H 'Content-Type: application/json' -d "$(cat "$TMP/templates/sleep/1.json")"
 
 # Wait for ACCEPTED: the launch is now unconfirmed, the wrapper has not written identity yet.
 for _ in $(seq 1 50); do
