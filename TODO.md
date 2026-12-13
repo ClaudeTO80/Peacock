@@ -50,6 +50,14 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [ ] P6: modulo `Transitions` con `transition(stato, evento)` usato da tutti i punti di scrittura, e test di tabella su ogni coppia. Prima del dispatcher.
 - [ ] P7: specifica della macchina a stati del dispatcher (sezione 6 della specifica), dopo l'approvazione di P1–P6.
 
+## Coda sul nodo centrale (da `docs/Peacock-coda-centrale.md`)
+
+- [x] Decisione: la coda dei run vive sul nodo centrale; l'agente ammette solo ciò che può lanciare subito.
+- [ ] Approvazione delle scelte della specifica (sezione 8): agente senza coda con `503 NO_CAPACITY`; template solo sul centrale; capacità per polling; `peacock_dispatch` verso il centrale; `runId` e `attemptId = <runId>-a<n>`; database `--runs-db` separato.
+- [ ] Fase A: registro dei run, `POST /runs`, scheduler su un agente. Test di integrazione dedicati.
+- [ ] Fase B: `GET /capacity` sull'agente, polling dal centrale, matching e ranking multi-agente.
+- [ ] Fase C: retry e `DECLARED_DEAD` sul dispatcher.
+
 ## Dipendenze da TK4CPP
 
 Submodule fissato a `b0393e2` (su `main` di TK4CPP, verificato il 13 dicembre 2026 con `git ls-tree`). Il ramo `feature/process-peacock-integration`
