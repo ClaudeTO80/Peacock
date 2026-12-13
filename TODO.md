@@ -60,6 +60,16 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [ ] Macchina a stati dei run e dei tentativi, come specifica separata prima del codice.
 - [ ] Comando dell'operatore `DECLARED_DEAD` con attore e motivazione persistiti.
 - [ ] Timeout di silenzio (valore iniziale 2 ore, da calibrare).
+- [ ] Matching macchina/job su sistema operativo, risorse e tag amministratore.
+- [ ] Ranking tra le macchine idonee: CPU meno carica, poi RAM libera maggiore.
+- [ ] Retry a tre livelli (globale, template, job) e rifiuto delle sottomissioni senza stima RAM.
+- [ ] Politica di concorrenza e latenza del centrale, con benchmark su N agenti che inviano cambi di stato in tempo reale.
+
+## Verifica risorse e template
+
+- [ ] Verifica delle risorse prima del lancio: sistema operativo, RAM libera, spazio disco, programmi installati.
+- [ ] Template di esecuzione con derivazione da altri template e stima RAM dichiarata nel template o fornita dall'utente.
+- [ ] Storico dei picchi RAM per template effettivo, e uso della RAM misurata al posto di quella dichiarata nel calcolo della coda.
 
 ## Trasferimento file
 
@@ -91,3 +101,26 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [ ] Regole di installazione e `PeacockConfig.cmake` con `find_package(Peacock)`.
 - [ ] Test con GoogleTest, se si decide di adottarlo al posto dell'harness minimale.
 - [ ] Benchmark dei trasferimenti secondo gli scenari del documento di design.
+
+## Robustezza e test (aggiunte)
+
+- [ ] Harness di iniezione di guasti: kill dell'agente e del wrapper in ogni fase del ciclo di vita del run.
+- [ ] Test di integrazione multi-agente con dispatcher reale, non solo con client di test.
+- [ ] Calibrazione misurata dei timeout (`DRAINING` 2 s, `--orphan-timeout` 60 s, `--poll-ms` 1000 ms, silenzio 2 ore) su run reali, con i dati nel documento di design.
+- [ ] Test del wrapper e del cancel su Windows.
+
+## Sicurezza
+
+- [ ] Modello minimo delle minacce: chi può sottomettere run, chi riceve file, cosa può fare un agente compromesso.
+- [ ] Gestione di chiavi e certificati: scadenza, rotazione e revoca.
+
+## CLI e configurazione
+
+- [ ] CLI per sottomissione, stato e cancel dei run (oggi solo endpoint HTTP).
+- [ ] File di configurazione per template, macchine, retry e parametri di coda.
+
+## Documentazione e CI
+
+- [ ] Workflow CI con matrice GCC/Clang su Linux e Windows, e sanitizer come job separati.
+- [ ] README allineato a ogni merge: oggi descrive ancora la 0.1.0 e non l'agente attuale.
+- [ ] CHANGELOG e tag di release.
