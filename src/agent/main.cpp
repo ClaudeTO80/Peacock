@@ -11,18 +11,24 @@
  * certificates. A client without such a certificate is refused during the handshake (mutual TLS).
  * On SIGINT or SIGTERM the agent enters the `DRAINING` state: it keeps answering
  * `/health` with that state for a short grace window, so the dispatcher can see
- * the announced shutdown, then closes the listener. The event log is added in a
- * later version.
+ * the announced shutdown, then closes the listener.
+ *
+ * With `--central HOST:PORT` every run-state change is first appended to a durable event log and then
+ * applied; a separate thread delivers the logged events to the dispatcher in sequence order and
+ * acknowledges them, so an event is kept until the dispatcher has stored it.
  */
 #include <httplib.h>
 
 #include "Peacock/AtomicFile.hpp"
+#include "Peacock/EventJournal.hpp"
+#include "Peacock/EventLog.hpp"
 #include "Peacock/AttemptRecovery.hpp"
 #include "Peacock/JobSpec.hpp"
 #include "Peacock/AttemptSpec.hpp"
 #include "Peacock/RunRegistry.hpp"
 #include "Peacock/Scheduler.hpp"
 #include "Peacock/SystemMemory.hpp"
+#include "EventSender.hpp"
 
 #include <TK4CPP/Process.hpp>
 
@@ -35,10 +41,12 @@
 #include <expected>
 #include <fstream>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -94,6 +102,12 @@ struct Options {
     std::size_t maxJobs = defaultMaxJobs();  ///< Concurrency limit: jobs launched and not yet finished.
     std::int64_t agingMinutes = 10;        ///< Waiting minutes that add one point to a queued job's score.
     std::int64_t reserveAfterMinutes = 30; ///< Wait after which a blocked job holds the queue.
+    std::string centralAddress;            ///< HOST:PORT of the dispatcher; empty: events are not delivered.
+    std::string centralCaPath;             ///< PEM CA that signed the dispatcher's server certificate.
+    std::string centralCertPath;           ///< PEM client certificate this agent presents to the dispatcher.
+    std::string centralKeyPath;            ///< PEM private key of centralCertPath.
+    std::string agentId;                   ///< Identifier of this agent in the dispatcher.
+    std::string eventsFile = "peacock-events.log";  ///< Durable log of run-state events.
 };
 
 /**
@@ -131,7 +145,9 @@ bool parseArgs(int argc, char** argv, Options& out) {
         const std::string arg = argv[i];
         if (arg == "--cert" || arg == "--key" || arg == "--client-ca" || arg == "--runs-dir" || arg == "--templates-dir" ||
             arg == "--orphan-timeout" || arg == "--poll-ms" || arg == "--max-jobs" ||
-            arg == "--aging-minutes" || arg == "--reserve-after-minutes") {
+            arg == "--aging-minutes" || arg == "--reserve-after-minutes" || arg == "--central" ||
+            arg == "--central-ca" || arg == "--central-cert" || arg == "--central-key" ||
+            arg == "--agent-id" || arg == "--events-file") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -142,6 +158,18 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.keyPath = value;
             } else if (arg == "--client-ca") {
                 out.clientCaPath = value;
+            } else if (arg == "--central") {
+                out.centralAddress = value;
+            } else if (arg == "--central-ca") {
+                out.centralCaPath = value;
+            } else if (arg == "--central-cert") {
+                out.centralCertPath = value;
+            } else if (arg == "--central-key") {
+                out.centralKeyPath = value;
+            } else if (arg == "--agent-id") {
+                out.agentId = value;
+            } else if (arg == "--events-file") {
+                out.eventsFile = value;
             } else if (arg == "--runs-dir") {
                 out.runsDir = value;
             } else if (arg == "--templates-dir") {
@@ -176,6 +204,14 @@ bool parseArgs(int argc, char** argv, Options& out) {
             }
             portSeen = true;
         } else {
+            return false;
+        }
+    }
+    if (!out.centralAddress.empty()) {
+        // Delivering events needs the dispatcher's address, the CA that signed it, this agent's
+        // certificate and an identifier the dispatcher can tell apart from the other agents.
+        if (out.centralCaPath.empty() || out.centralCertPath.empty() || out.centralKeyPath.empty() ||
+            !peacock::isValidAgentId(out.agentId) || out.centralAddress.find(':') == std::string::npos) {
             return false;
         }
     }
@@ -425,6 +461,66 @@ void runLaunches(peacock::RunRegistry& registry, const std::filesystem::path& wr
     }
 }
 
+/// File in an attempt directory that holds the last state written to the event log.
+constexpr const char* kLoggedStateFile = "logged_state";
+
+/**
+ * @brief Logs a state transition: records the state in the attempt directory, then appends the event.
+ * @details The record is written first. If the agent stops in between, the next start finds a record that
+ *          differs from the state file and logs the state again (see ensureLoggedStates()).
+ * @return Nothing, or the reason the transition could not be logged.
+ */
+std::expected<void, std::string> logTransition(const std::filesystem::path& attemptDir, std::string_view attemptId,
+                                               std::string_view state, std::optional<peacock::EventLog>& eventLog,
+                                               std::mutex& eventsMutex) {
+    if (auto written = peacock::writeFileAtomic(attemptDir / kLoggedStateFile, state); !written) {
+        return std::unexpected("cannot record logged state: " + written.error());
+    }
+    const std::string payload = peacock::eventPayload(attemptId, state, epochMilliseconds());
+    std::lock_guard<std::mutex> lock(eventsMutex);
+    const auto appended = eventLog->append(payload);
+    if (!appended) {
+        return std::unexpected("event not logged: " + appended.error().message);
+    }
+    return {};
+}
+
+/**
+ * @brief Makes sure the event log ends with the state each attempt holds.
+ * @details A stop between the event record and the state write leaves a record that the state file does
+ *          not confirm, or a state with no event. Both are repaired here by logging the state the attempt
+ *          holds now. An attempt with no record predates event delivery: its state is adopted, not sent.
+ *          Caller holds g_queueMutex.
+ */
+void ensureLoggedStates(peacock::RunRegistry& registry, std::optional<peacock::EventLog>& eventLog,
+                        std::mutex& eventsMutex) {
+    const auto runs = registry.list();
+    if (!runs) {
+        std::fprintf(stderr, "event log check: %s\n", runs.error().message.c_str());
+        return;
+    }
+    for (const auto& run : *runs) {
+        if (run.state == "STARTING" || run.state == "ORPHANED_START") {
+            continue;  // no state yet: nothing to log
+        }
+        const std::filesystem::path attemptDir = registry.root() / run.attemptId;
+        std::ifstream in(attemptDir / kLoggedStateFile, std::ios::binary);
+        if (!in) {
+            (void)peacock::writeFileAtomic(attemptDir / kLoggedStateFile, run.state);
+            continue;
+        }
+        const std::string logged((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (logged == run.state) {
+            continue;
+        }
+        if (auto repaired = logTransition(attemptDir, run.attemptId, run.state, eventLog, eventsMutex); !repaired) {
+            std::fprintf(stderr, "event log check: %s for %s: %s\n", run.state.c_str(), run.attemptId.c_str(),
+                         repaired.error().c_str());
+            std::fflush(stderr);
+        }
+    }
+}
+
 /**
  * @brief Returns the agent state reported by `/health`.
  * @return `DRAINING` after a shutdown request, `UP` otherwise.
@@ -453,6 +549,8 @@ int main(int argc, char** argv) {
                      "usage: %s [port] --cert CERT.pem --key KEY.pem --client-ca CA.pem [--runs-dir DIR] "
                      "[--templates-dir DIR] [--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] "
                      "[--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M] "
+                     "[--central HOST:PORT --central-ca CA.pem --central-cert CERT.pem --central-key KEY.pem "
+                     "--agent-id ID] [--events-file FILE] "
                      "(TLS and client certificates are required; peacock_wrapper must sit next to the agent)\n",
                      argv[0]);
         return 2;
@@ -492,6 +590,42 @@ int main(int argc, char** argv) {
     peacock::RunRegistry registry(
         options.runsDir, std::chrono::seconds(options.orphanTimeoutSeconds));
 
+    // Every state change is logged before it is applied, so the dispatcher hears about each state the agent
+    // holds. The log is opened before reconciliation, which may change states too.
+    std::mutex eventsMutex;
+    std::optional<peacock::EventLog> eventLog;
+    const bool deliverEvents = !options.centralAddress.empty();
+    std::string streamId;
+    if (deliverEvents) {
+        // The stream identifies this log to the dispatcher. A log that is missing starts a new stream, so the
+        // dispatcher never mixes its sequence numbers with an older log's (see EventSender).
+        const std::filesystem::path streamFile = options.eventsFile + ".stream";
+        std::error_code ec;
+        const bool logPresent = std::filesystem::exists(options.eventsFile, ec);
+        if (!logPresent || !std::filesystem::exists(streamFile, ec)) {
+            streamId = peacock::newIdentifier();
+            if (auto saved = peacock::writeFileAtomic(streamFile, streamId); !saved) {
+                std::fprintf(stderr, "cannot record event stream %s: %s\n", streamFile.c_str(), saved.error().c_str());
+                return 1;
+            }
+        } else {
+            std::ifstream in(streamFile, std::ios::binary);
+            streamId.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        auto opened = peacock::EventLog::open(options.eventsFile);
+        if (!opened) {
+            std::fprintf(stderr, "cannot open event log %s: %s\n", options.eventsFile.c_str(),
+                         opened.error().message.c_str());
+            return 1;
+        }
+        eventLog.emplace(std::move(*opened));
+        registry.setStateObserver([&registry, &eventLog, &eventsMutex](std::string_view attemptId,
+                                                                       std::string_view state)
+                                      -> std::expected<void, std::string> {
+            return logTransition(registry.root() / std::string(attemptId), attemptId, state, eventLog, eventsMutex);
+        });
+    }
+
     // The agent does not trust its memory after a restart: states are rebuilt from the
     // wrapper files before any request is served.
     const auto reconciled = peacock::reconcileRuns(registry, peacock::linuxProcessStartTime);
@@ -502,6 +636,10 @@ int main(int argc, char** argv) {
     }
     std::printf("reconciled %zu attempt(s), %zu updated\n", reconciled->examined,
                 reconciled->updated);
+    if (deliverEvents) {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        ensureLoggedStates(registry, eventLog, eventsMutex);
+    }
     // Cancels a job that is accepted or running. The marker is picked up by the wrapper, which stops
     // the job and records KILLED_BY_REQUEST. A job still starting is stopped as soon as it runs.
     server.Post(R"(/runs/([^/]+)/cancel)", [&](const httplib::Request& req, httplib::Response& res) {
@@ -658,6 +796,55 @@ int main(int argc, char** argv) {
 
     std::thread serving([&server] { server.listen_after_bind(); });
 
+    // Delivery to the dispatcher runs in its own thread and never blocks a run or a request.
+    std::atomic<bool> senderStop{false};
+    std::thread sender;
+    if (deliverEvents) {
+        const auto colon = options.centralAddress.rfind(':');
+        peacock::CentralSettings settings;
+        settings.endpoint.host = options.centralAddress.substr(0, colon);
+        settings.endpoint.port = std::atoi(options.centralAddress.c_str() + colon + 1);
+        settings.endpoint.caPath = options.centralCaPath;
+        settings.endpoint.certPath = options.centralCertPath;
+        settings.endpoint.keyPath = options.centralKeyPath;
+        settings.agentId = options.agentId;
+        settings.streamId = streamId;
+        settings.epochFile = options.eventsFile + ".epoch";
+        // Taken from the state files under the queue lock, so no transition is half applied; the base is the
+        // last event logged, and every state change happens under that same lock.
+        peacock::SnapshotProvider snapshot = [&registry, &eventLog, &eventsMutex]()
+            -> std::expected<peacock::Snapshot, std::string> {
+            std::lock_guard<std::mutex> queue(g_queueMutex);
+            const auto runs = registry.list();
+            if (!runs) {
+                return std::unexpected(runs.error().message);
+            }
+            peacock::Snapshot taken;
+            {
+                std::lock_guard<std::mutex> lock(eventsMutex);
+                taken.baseSeq = eventLog->lastSeq();
+            }
+            taken.statesJson = "[";
+            bool first = true;
+            for (const auto& run : *runs) {
+                if (run.state == "STARTING" || run.state == "ORPHANED_START") {
+                    continue;
+                }
+                if (!first) {
+                    taken.statesJson += ',';
+                }
+                first = false;
+                taken.statesJson += R"({"attemptId":")" + jsonEscape(run.attemptId) + R"(","state":")" +
+                                    jsonEscape(run.state) + R"("})";
+            }
+            taken.statesJson += "]";
+            return taken;
+        };
+        sender = std::thread([&eventLog, &eventsMutex, &senderStop, settings, snapshot] {
+            peacock::EventSender(*eventLog, eventsMutex, settings, snapshot).run(senderStop);
+        });
+    }
+
     // Real-time state: recompute non-final attempts from their wrapper files. This
     // thread is the only writer of states after startup; the HTTP handlers only read
     // them and create new attempts.
@@ -665,7 +852,7 @@ int main(int argc, char** argv) {
     // files, then chooses the queued jobs that fit. It holds g_queueMutex only for the recomputation
     // and the choice, so admission and cancel never see a half-updated queue. The launches run after
     // the lock is released, because each one can take up to the launch timeout.
-    std::thread monitor([&registry, &options, &wrapperPath] {
+    std::thread monitor([&registry, &options, &wrapperPath, &eventLog, &eventsMutex, deliverEvents] {
         while (!g_monitorStop.load()) {
             std::vector<PendingLaunch> pending;
             {
@@ -676,6 +863,9 @@ int main(int argc, char** argv) {
                 } else if (report->updated > 0) {
                     std::printf("state monitor: %zu attempt(s) updated\n", report->updated);
                     std::fflush(stdout);
+                }
+                if (deliverEvents) {
+                    ensureLoggedStates(registry, eventLog, eventsMutex);
                 }
                 pending = planDispatch(registry, options);
             }
@@ -701,5 +891,9 @@ int main(int argc, char** argv) {
     serving.join();
     g_monitorStop = true;
     monitor.join();
+    senderStop = true;
+    if (sender.joinable()) {
+        sender.join();
+    }
     return 0;
 }
