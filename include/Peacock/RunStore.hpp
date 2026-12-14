@@ -49,6 +49,9 @@ struct RunRecord {
     std::string specJson;       ///< The expanded job, as sent to agents.
     std::int64_t ramMb = 0;     ///< Memory estimate of the job.
     std::int64_t priority = 0;  ///< Base priority of the job.
+    std::string requiredOs;     ///< Operating system the machine must have; empty: any.
+    std::vector<std::string> requiredTags;  ///< Tags the machine must have.
+    std::int64_t retries = 0;   ///< Attempts that were lost or failed to start, and were retried.
     std::int64_t submittedMs = 0;
     std::string state;          ///< One of run_state.
     std::string reason;         ///< Why the run is in its state, when that is useful (for example NO_CAPACITY).
@@ -78,6 +81,7 @@ inline constexpr const char* kDispatched = "DISPATCHED";
 inline constexpr const char* kRefused = "REFUSED";
 inline constexpr const char* kRejected = "REJECTED";
 inline constexpr const char* kAgentRevoked = "AGENT_REVOKED";
+inline constexpr const char* kDeclaredDead = "DECLARED_DEAD";
 }  // namespace attempt_state
 
 /**
@@ -144,6 +148,25 @@ public:
 
     /** @brief True if revokeAgent was called for this agent. */
     [[nodiscard]] std::expected<bool, std::string> agentRevoked(std::string_view agentId);
+
+    /**
+     * @brief Records that an operator declared an agent dead, and settles its unfinished attempts.
+     * @details Each DISPATCHED run served by the agent gets one more retry: it goes back to QUEUED while the
+     *          retries stay below @p maxAttempts, and becomes INFRA otherwise. The attempts become DECLARED_DEAD,
+     *          which is final. The declaration keeps its first actor and reason.
+     * @return The number of runs that were settled.
+     */
+    [[nodiscard]] std::expected<std::size_t, std::string> declareAgentDead(std::string_view agentId,
+                                                                          std::string_view actor,
+                                                                          std::string_view reason,
+                                                                          std::int64_t nowMs,
+                                                                          std::int64_t maxAttempts);
+
+    /** @brief True if the agent was revoked or declared dead: it receives no more work. */
+    [[nodiscard]] std::expected<bool, std::string> agentExcluded(std::string_view agentId);
+
+    /** @brief Sets the reason of a QUEUED run, for example UNSATISFIABLE or NO_CAPACITY. */
+    [[nodiscard]] std::expected<void, std::string> setQueuedReason(std::string_view runId, std::string_view reason);
 
     /**
      * @brief Cancels a QUEUED run at once, or records the request for a DISPATCHED one.

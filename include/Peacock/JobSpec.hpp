@@ -22,6 +22,9 @@ struct JobSpec {
     std::string workdir;             ///< Absolute working directory; empty means the attempt directory.
     std::int64_t ramMb = 0;          ///< Memory the job is expected to need, in MiB (template `ramMb`, required).
     std::int64_t priority = 0;       ///< Base priority of the job (template `priority`, default 0).
+    std::string requiredOs;          ///< Operating system a machine must have (template `requirements.os`); empty: any.
+    std::vector<std::string> requiredTags;  ///< Tags a machine must have (template `requirements.tags`). Dispatcher only:
+                                            ///< serializeDispatchSpec does not send them to the agent.
 };
 
 /**

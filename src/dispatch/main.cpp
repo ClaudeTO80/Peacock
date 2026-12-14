@@ -10,6 +10,9 @@
  *            `X-Submission-Id: SUBMISSION`. Repeating the same submission id returns the same run.
  *          - `status RUN`                          GET /runs/RUN
  *          - `cancel RUN`                          POST /runs/RUN/cancel
+ *          - `agents`                              GET /agents: state and last capacity of each agent
+ *          - `declare-dead AGENT --operator NAME --reason TEXT`  POST /agents/AGENT/declare-dead; the agent must
+ *            be UNREACHABLE; its unfinished runs are retried or become INFRA
  *
  *          Agent commands (need --agent, for diagnosis only; they do not need the token):
  *          - `health`                              GET /health
@@ -53,6 +56,8 @@ struct Command {
     std::vector<std::string> positional;                          ///< Arguments of the command.
     std::vector<std::pair<std::string, std::string>> options;     ///< `--option K=V` of submit.
     std::vector<std::string> inputs;                              ///< `--input ARG` of submit.
+    std::string reason;                                           ///< `--reason TEXT` of declare-dead.
+    std::string operatorName;                                     ///< `--operator NAME` of declare-dead.
 };
 
 /**
@@ -134,7 +139,12 @@ std::optional<Command> parseCommandLine(int argc, char** argv) {
 
     for (; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (cmd.name == "submit" && (arg == "--option" || arg == "--input")) {
+        if (cmd.name == "declare-dead" && (arg == "--reason" || arg == "--operator")) {
+            if (i + 1 >= argc) {
+                return std::nullopt;
+            }
+            (arg == "--reason" ? cmd.reason : cmd.operatorName) = argv[++i];
+        } else if (cmd.name == "submit" && (arg == "--option" || arg == "--input")) {
             if (i + 1 >= argc) {
                 return std::nullopt;
             }
@@ -239,6 +249,14 @@ int main(int argc, char** argv) {
         reply = client.post("/runs", submitBody(cmd, cmd.positional[1], cmd.positional[2]), headers);
     } else if (cmd.central && cmd.name == "status" && cmd.positional.size() == 1) {
         reply = client.get("/runs/" + cmd.positional[0], auth);
+    } else if (cmd.central && cmd.name == "agents" && cmd.positional.empty()) {
+        reply = client.get("/agents", auth);
+    } else if (cmd.central && cmd.name == "declare-dead" && cmd.positional.size() == 1 && !cmd.reason.empty() &&
+               !cmd.operatorName.empty()) {
+        Headers headers = auth;
+        headers.emplace_back("X-Operator", cmd.operatorName);
+        reply = client.post("/agents/" + cmd.positional[0] + "/declare-dead",
+                            R"({"reason":)" + peacock::jsonQuote(cmd.reason) + "}", headers);
     } else if (cmd.central && cmd.name == "cancel" && cmd.positional.size() == 1) {
         reply = client.post("/runs/" + cmd.positional[0] + "/cancel", "", auth);
     } else {

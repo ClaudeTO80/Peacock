@@ -19,6 +19,7 @@
  */
 #include <httplib.h>
 
+#include "Peacock/AgentClient.hpp"
 #include "Peacock/AtomicFile.hpp"
 #include "Peacock/EventJournal.hpp"
 #include "Peacock/EventLog.hpp"
@@ -42,6 +43,7 @@
 #include <expected>
 #include <fstream>
 #include <filesystem>
+#include <format>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -109,6 +111,7 @@ struct Options {
     std::string agentId;                   ///< Identifier of this agent in the dispatcher.
     std::string identityDir = "peacock-identity";  ///< Holds the agent's private key (agent.key).
     std::string eventsFile = "peacock-events.log";  ///< Durable log of run-state events.
+    std::vector<std::string> tags;         ///< Labels the dispatcher matches against a job's required tags.
 };
 
 /**
@@ -148,7 +151,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
             arg == "--orphan-timeout" || arg == "--poll-ms" || arg == "--max-jobs" ||
             arg == "--aging-minutes" || arg == "--reserve-after-minutes" || arg == "--central" ||
             arg == "--central-ca" || arg == "--central-cert" || arg == "--central-key" || arg == "--identity-dir" ||
-            arg == "--agent-id" || arg == "--events-file") {
+            arg == "--agent-id" || arg == "--events-file" || arg == "--tags") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -171,6 +174,16 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.identityDir = value;
             } else if (arg == "--agent-id") {
                 out.agentId = value;
+            } else if (arg == "--tags") {
+                std::string tag;
+                for (const char c : value + ",") {
+                    if (c == ',') {
+                        if (!tag.empty()) out.tags.push_back(tag);
+                        tag.clear();
+                    } else {
+                        tag += c;
+                    }
+                }
             } else if (arg == "--events-file") {
                 out.eventsFile = value;
             } else if (arg == "--runs-dir") {
@@ -432,6 +445,65 @@ std::expected<bool, std::string> admissionFits(peacock::RunRegistry& registry, c
 }
 
 /**
+ * @brief One-minute load average from /proc/loadavg.
+ */
+std::expected<double, std::string> oneMinuteLoad() {
+    std::ifstream in("/proc/loadavg");
+    double load = 0.0;
+    if (!(in >> load)) {
+        return std::unexpected(std::string("cannot read /proc/loadavg"));
+    }
+    return load;
+}
+
+/**
+ * @brief The capacity this agent reports to the dispatcher, as JSON.
+ * @details ramFreeMb is the figure admissionFits compares against: memory left after the margin and after the jobs
+ *          that occupy a slot. A placement the dispatcher computes from it is accepted here unless another job was
+ *          admitted in between, and then the start gets 503 NO_CAPACITY.
+ * @return The JSON document, or an error if memory, the registry or the load cannot be read.
+ */
+std::expected<std::string, std::string> capacityJson(peacock::RunRegistry& registry, const Options& options) {
+    const auto runs = registry.list();
+    if (!runs) {
+        return std::unexpected(runs.error().message);
+    }
+    const auto memory = peacock::readMemoryInfo();
+    if (!memory) {
+        return std::unexpected(memory.error());
+    }
+    const auto load = oneMinuteLoad();
+    if (!load) {
+        return std::unexpected(load.error());
+    }
+    std::size_t occupiedJobs = 0;
+    std::int64_t occupiedMb = 0;
+    for (const auto& run : *runs) {
+        if (!(run.state == "QUEUED" || occupiesSlot(run.state))) {
+            continue;
+        }
+        ++occupiedJobs;
+        const auto spec = loadAttemptSpec(std::filesystem::path(options.runsDir) / run.attemptId);
+        if (spec) {
+            occupiedMb += spec->job.ramMb;
+        }
+    }
+    const std::int64_t freeMb = memory->availableMb - peacock::memoryMarginMb(memory->totalMb) - occupiedMb;
+    const std::size_t slotsFree = occupiedJobs < options.maxJobs ? options.maxJobs - occupiedJobs : 0;
+
+    std::string tags = "[";
+    for (std::size_t i = 0; i < options.tags.size(); ++i) {
+        if (i > 0) tags += ",";
+        tags += peacock::jsonQuote(options.tags[i]);
+    }
+    tags += "]";
+    return std::format(
+        R"({{"agentId":{},"os":"linux","cores":{},"cpuLoad":{:.2f},"ramTotalMb":{},"ramFreeMb":{},"slotsFree":{},"tags":{}}})",
+        peacock::jsonQuote(options.agentId), std::thread::hardware_concurrency(), *load, memory->totalMb,
+        std::max<std::int64_t>(freeMb, 0), slotsFree, tags);
+}
+
+/**
  * @brief Chooses the queued jobs to launch now and marks them ACCEPTED.
  * @details Caller holds g_queueMutex. Only the choice and the state change happen here. The launches
  *          run afterwards, without the lock, so that admission and cancel are never kept waiting for a
@@ -601,7 +673,7 @@ int main(int argc, char** argv) {
                      "[--orphan-timeout SECONDS] [--poll-ms MILLISECONDS] "
                      "[--max-jobs N] [--aging-minutes M] [--reserve-after-minutes M] "
                      "[--central HOST:PORT --central-ca CA.pem --central-cert CERT.pem --central-key KEY.pem "
-                     "--agent-id ID] [--identity-dir DIR] [--events-file FILE] "
+                     "--agent-id ID] [--tags a,b] [--identity-dir DIR] [--events-file FILE] "
                      "(TLS and client certificates are required; peacock_wrapper must sit next to the agent)\n",
                      argv[0]);
         return 2;
@@ -751,6 +823,16 @@ int main(int argc, char** argv) {
                         "application/json");
     });
 
+    server.Get("/capacity", [&registry, &options](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        const auto body = capacityJson(registry, options);
+        if (!body) {
+            res.status = 500;
+            res.set_content(R"({"error":"cannot read capacity"})", "application/json");
+            return;
+        }
+        res.set_content(*body, "application/json");
+    });
     server.Get("/runs", [&registry](const httplib::Request&, httplib::Response& res) {
         const auto runs = registry.list();
         if (!runs) {

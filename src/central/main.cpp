@@ -34,6 +34,7 @@
 
 #include "Peacock/AtomicFile.hpp"
 #include "Peacock/AgentClient.hpp"
+#include "Peacock/Placement.hpp"
 #include "Peacock/EventJournal.hpp"
 #include "Peacock/JobSpec.hpp"
 #include "Peacock/RunStore.hpp"
@@ -52,7 +53,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
+#include <format>
 #include <map>
 #include <mutex>
 #include <string>
@@ -90,8 +93,10 @@ struct Options {
     long dropReplies = 0;                        ///< Test hook: answers to withhold after storing.
     std::string runsDbPath = "peacock-runs.db";       ///< SQLite file of the runs and their attempts.
     std::string templatesDir = "peacock-templates";   ///< Root of the job templates (the dispatcher expands them).
-    std::string agentId;                              ///< Agent that receives the dispatched runs.
-    std::string agentAddress;                         ///< HOST:PORT of that agent; empty: nothing is dispatched.
+    std::vector<std::pair<std::string, std::string>> agents;  ///< (agent id, HOST:PORT) of each agent driven.
+    long capacityMilliseconds = 2000;                 ///< Interval between two GET /capacity polls of an agent.
+    long silenceMilliseconds = 7200000;               ///< Silence after which an agent is UNREACHABLE (2 h).
+    long maxAttempts = 3;                             ///< Attempts a run may use before it becomes INFRA.
     std::string agentCaPath;                          ///< PEM CA that signed the agent's server certificate.
     std::string agentCertPath;                        ///< PEM client certificate presented to the agent.
     std::string agentKeyPath;                         ///< PEM private key of agentCertPath.
@@ -109,9 +114,10 @@ bool parseArgs(int argc, char** argv, Options& out) {
         const std::string arg = argv[i];
         if (arg == "--cert" || arg == "--key" || arg == "--client-ca" || arg == "--journal-dir" ||
             arg == "--drop-replies" || arg == "--db" || arg == "--revocation" || arg == "--admin-token-file" ||
-            arg == "--runs-db" || arg == "--templates-dir" || arg == "--agent-id" || arg == "--agent" ||
+            arg == "--runs-db" || arg == "--templates-dir" || arg == "--agent" ||
             arg == "--agent-ca" || arg == "--agent-cert" || arg == "--agent-key" || arg == "--dispatch-ms" ||
-            arg == "--max-start-failures") {
+            arg == "--max-start-failures" || arg == "--capacity-ms" || arg == "--silence-ms" ||
+            arg == "--max-attempts") {
             if (i + 1 >= argc) {
                 return false;
             }
@@ -134,10 +140,12 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 out.runsDbPath = value;
             } else if (arg == "--templates-dir") {
                 out.templatesDir = value;
-            } else if (arg == "--agent-id") {
-                out.agentId = value;
             } else if (arg == "--agent") {
-                out.agentAddress = value;
+                const auto eq = value.find('=');
+                if (eq == std::string::npos || eq == 0 || eq + 1 == value.size()) {
+                    return false;  // expected ID=HOST:PORT
+                }
+                out.agents.emplace_back(value.substr(0, eq), value.substr(eq + 1));
             } else if (arg == "--agent-ca") {
                 out.agentCaPath = value;
             } else if (arg == "--agent-cert") {
@@ -155,6 +163,21 @@ bool parseArgs(int argc, char** argv, Options& out) {
                         return false;
                     }
                     out.dispatchMilliseconds = number;
+                } else if (arg == "--capacity-ms") {
+                    if (number < 100) {
+                        return false;
+                    }
+                    out.capacityMilliseconds = number;
+                } else if (arg == "--silence-ms") {
+                    if (number < 100) {
+                        return false;
+                    }
+                    out.silenceMilliseconds = number;
+                } else if (arg == "--max-attempts") {
+                    if (number < 1) {
+                        return false;
+                    }
+                    out.maxAttempts = number;
                 } else if (arg == "--max-start-failures") {
                     if (number < 1) {
                         return false;
@@ -176,8 +199,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
             return false;
         }
     }
-    if (!out.agentAddress.empty() &&
-        (out.agentId.empty() || out.agentCaPath.empty() || out.agentCertPath.empty() || out.agentKeyPath.empty())) {
+    if (!out.agents.empty() && (out.agentCaPath.empty() || out.agentCertPath.empty() || out.agentKeyPath.empty())) {
         return false;  // dispatching needs the agent's name and the certificates to call it
     }
     return !out.certPath.empty() && !out.keyPath.empty() && !out.clientCaPath.empty() && !out.adminTokenPath.empty();
@@ -632,79 +654,324 @@ std::expected<void, std::string> applyEventStates(peacock::RunStore& runs, const
 }
 
 /**
- * @brief Records the agent's answer to a start call.
- * @return false when the agent cannot take more work now, so the dispatch loop should stop for this round.
+ * @brief One agent as the dispatcher drives it: its client, and its last answer to GET /capacity.
  */
-bool handleStartReply(peacock::RunStore& runs, const peacock::AttemptRecord& attempt,
-                      const std::expected<peacock::AgentReply, peacock::AgentError>& reply) {
+struct FleetMember {
+    std::string id;                                    ///< Identifier of the agent.
+    std::unique_ptr<peacock::AgentClient> client;      ///< Mutual TLS client for the agent.
+    peacock::AgentCapacity capacity;                   ///< Last good capacity answer (valid when lastSeenMs > 0).
+    std::int64_t lastSeenMs = 0;                       ///< Time of the last good answer; 0: never answered.
+    std::int64_t lastPollMs = 0;                       ///< Time of the last poll, good or not.
+};
+using Fleet = std::vector<std::unique_ptr<FleetMember>>;
+
+/// Guards the capacity and timing fields of the fleet members, which the HTTP routes read.
+std::mutex g_fleetMutex;
+
+/**
+ * @brief The fleet member with this id, or nullptr.
+ */
+FleetMember* findMember(Fleet& fleet, const std::string& id) {
+    for (auto& member : fleet) {
+        if (member->id == id) {
+            return member.get();
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * @brief An optional integer member of a JSON object.
+ */
+std::optional<std::int64_t> intMember(const TK4CPP::JSON::Value::Object& object, const char* name) {
+    const TK4CPP::JSON::Value* value = member(object, name);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    const auto number = value->asInt64();
+    if (!number) {
+        return std::nullopt;
+    }
+    return *number;
+}
+
+/**
+ * @brief An optional floating-point member of a JSON object.
+ */
+std::optional<double> doubleMember(const TK4CPP::JSON::Value::Object& object, const char* name) {
+    const TK4CPP::JSON::Value* value = member(object, name);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    const auto number = value->asDouble();
+    if (!number) {
+        return std::nullopt;
+    }
+    return *number;
+}
+
+/**
+ * @brief An optional array-of-strings member of a JSON object.
+ */
+std::optional<std::vector<std::string>> tagsMember(const TK4CPP::JSON::Value::Object& object, const char* name) {
+    const TK4CPP::JSON::Value* value = member(object, name);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    const auto array = value->asArray();
+    if (!array) {
+        return std::nullopt;
+    }
+    std::vector<std::string> tags;
+    for (const TK4CPP::JSON::Value& element : array->get()) {
+        const auto text = element.asString();
+        if (!text) {
+            return std::nullopt;
+        }
+        tags.push_back(*text);
+    }
+    return tags;
+}
+
+/**
+ * @brief Decodes an agent's answer to GET /capacity.
+ */
+std::expected<peacock::AgentCapacity, std::string> parseCapacity(const std::string& body) {
+    const auto root = TK4CPP::JSON::parse(body);
+    if (!root) {
+        return std::unexpected(std::string("capacity answer is not JSON"));
+    }
+    const auto object = root->asObject();
+    if (!object) {
+        return std::unexpected(std::string("capacity answer is not an object"));
+    }
+    const auto id = stringMember(object->get(), "agentId");
+    const auto os = stringMember(object->get(), "os");
+    const auto cpu = doubleMember(object->get(), "cpuLoad");
+    const auto total = intMember(object->get(), "ramTotalMb");
+    const auto freeMb = intMember(object->get(), "ramFreeMb");
+    const auto slots = intMember(object->get(), "slotsFree");
+    const auto tags = tagsMember(object->get(), "tags");
+    if (!id || !os || !cpu || !total || !freeMb || !slots || !tags) {
+        return std::unexpected(std::string("capacity answer lacks a field"));
+    }
+    peacock::AgentCapacity capacity;
+    capacity.agentId = *id;
+    capacity.os = *os;
+    capacity.cpuLoad = *cpu;
+    capacity.ramTotalMb = *total;
+    capacity.ramFreeMb = *freeMb;
+    capacity.slotsFree = *slots;
+    capacity.tags = *tags;
+    return capacity;
+}
+
+/**
+ * @brief Whether the agent answered recently enough to be considered reachable.
+ */
+bool isReachable(const FleetMember& member, std::int64_t now, long silenceMilliseconds) {
+    return member.lastSeenMs > 0 && now - member.lastSeenMs <= silenceMilliseconds;
+}
+
+/**
+ * @brief Asks every agent that is due for its capacity. A failed or invalid answer keeps the last good one; the
+ *        agent becomes UNREACHABLE only after the silence limit.
+ */
+void refreshCapacity(Fleet& fleet, long capacityMilliseconds) {
+    for (auto& member : fleet) {
+        const std::int64_t started = epochMilliseconds();
+        {
+            std::lock_guard<std::mutex> lock(g_fleetMutex);
+            if (started - member->lastPollMs < capacityMilliseconds) {
+                continue;
+            }
+            member->lastPollMs = started;
+        }
+        const auto reply = member->client->get("/capacity");
+        if (!reply || reply->status != 200) {
+            std::fprintf(stderr, "capacity %s: no answer\n", member->id.c_str());
+            continue;
+        }
+        const auto capacity = parseCapacity(reply->body);
+        if (!capacity) {
+            std::fprintf(stderr, "capacity %s: %s\n", member->id.c_str(), capacity.error().c_str());
+            continue;
+        }
+        if (capacity->agentId != member->id) {
+            std::fprintf(stderr, "capacity %s: the agent answered as %s\n", member->id.c_str(),
+                         capacity->agentId.c_str());
+            continue;
+        }
+        std::lock_guard<std::mutex> lock(g_fleetMutex);
+        member->capacity = *capacity;
+        member->lastSeenMs = epochMilliseconds();
+    }
+}
+
+/**
+ * @brief What the agent answered to a start call.
+ */
+enum class Start {
+    Accepted,  ///< 200 or 202: the attempt is admitted and confirmed.
+    Refused,   ///< 503: no room now; the attempt is closed and the run queues again.
+    Rejected,  ///< 400: the agent refused the specification; the run is REJECTED.
+    Failed,    ///< No answer or another status: the attempt stays DISPATCHED and is sent again later.
+};
+
+/**
+ * @brief Records the agent's answer to a start call in the run store.
+ */
+Start handleStartReply(peacock::RunStore& runs, const peacock::AttemptRecord& attempt,
+                       const std::expected<peacock::AgentReply, peacock::AgentError>& reply) {
     if (!reply) {
         std::fprintf(stderr, "dispatch %s: agent unreachable: %s\n", attempt.attemptId.c_str(),
                      reply.error().message.c_str());
-        return false;
+        return Start::Failed;
     }
     if (reply->status == 200 || reply->status == 202) {
         (void)runs.confirm(attempt.attemptId);
-        return true;
+        return Start::Accepted;
     }
     if (reply->status == 503) {
-        // No room on the agent right now: the attempt never existed there, so it is closed and the run waits.
         (void)runs.closeAttempt(attempt.attemptId, peacock::attempt_state::kRefused, peacock::run_state::kQueued,
                                 "NO_CAPACITY");
-        return false;
+        return Start::Refused;
     }
     if (reply->status == 400) {
         (void)runs.closeAttempt(attempt.attemptId, peacock::attempt_state::kRejected, peacock::run_state::kRejected,
                                 "agent refused the job: " + reply->body);
-        return true;
+        return Start::Rejected;
     }
     std::fprintf(stderr, "dispatch %s: agent answered %d\n", attempt.attemptId.c_str(), reply->status);
-    return false;
+    return Start::Failed;
 }
 
 /**
- * @brief One round of dispatch: resend starts not yet accepted, start queued runs, forward cancellations.
- * @details Starts go out one run at a time and the round stops at the first refusal, so a full agent is not
- *          asked again and again in the same round. A cancelled run whose attempt was never admitted by the
- *          agent (404 on cancel) is closed here, because the agent will send no event for it.
+ * @brief Subtracts what a placed job takes from the agent's share of this round's view.
  */
-void dispatchRound(peacock::RunStore& runs, const peacock::AgentClient& client, const std::string& agentId) {
-    const auto revoked = runs.agentRevoked(agentId);
-    if (!revoked) {
-        std::fprintf(stderr, "dispatch: cannot read the revocations: %s\n", revoked.error().c_str());
-        return;
+void takeCapacity(std::vector<peacock::AgentCapacity>& view, const std::string& agentId, std::int64_t ramMb) {
+    for (peacock::AgentCapacity& capacity : view) {
+        if (capacity.agentId == agentId) {
+            capacity.slotsFree -= 1;
+            capacity.ramFreeMb -= ramMb;
+        }
     }
-    if (*revoked) {
-        return;  // a revoked agent receives nothing more; its runs are already AGENT_REVOKED
+}
+
+/**
+ * @brief Marks an agent as having no room for the rest of this round, in the view and in the fleet.
+ * @details Without this, a full agent would be asked again at every tick until the next capacity poll.
+ */
+void noRoom(std::vector<peacock::AgentCapacity>& view, Fleet& fleet, const std::string& agentId) {
+    for (peacock::AgentCapacity& capacity : view) {
+        if (capacity.agentId == agentId) {
+            capacity.slotsFree = 0;
+        }
     }
+    std::lock_guard<std::mutex> lock(g_fleetMutex);
+    if (FleetMember* member = findMember(fleet, agentId); member != nullptr) {
+        member->capacity.slotsFree = 0;
+    }
+}
+
+/**
+ * @brief One round of dispatch over the fleet.
+ * @details Refreshes the capacities, resends the starts not yet accepted, places each queued run on the best
+ *          machine that can take it now, and forwards the cancellations. A run no machine could ever take is
+ *          UNSATISFIABLE; one that waits for room is NO_CAPACITY. The view is updated as runs are placed, so one
+ *          round never sends more than the agents can take.
+ */
+void dispatchRound(peacock::RunStore& runs, Fleet& fleet, const Options& options) {
+    refreshCapacity(fleet, options.capacityMilliseconds);
+    const std::int64_t now = epochMilliseconds();
+
+    // Exclusions live in the database, so they are read before taking the fleet lock.
+    std::map<std::string, bool> excluded;
+    for (const auto& member : fleet) {
+        const auto flag = runs.agentExcluded(member->id);
+        if (!flag) {
+            std::fprintf(stderr, "dispatch: cannot read the exclusions: %s\n", flag.error().c_str());
+            return;
+        }
+        excluded[member->id] = *flag;
+    }
+    std::vector<peacock::AgentCapacity> view;
+    {
+        std::lock_guard<std::mutex> lock(g_fleetMutex);
+        for (const auto& member : fleet) {
+            peacock::AgentCapacity capacity = member->capacity;
+            capacity.agentId = member->id;
+            capacity.usable = isReachable(*member, now, options.silenceMilliseconds) && !excluded[member->id];
+            view.push_back(capacity);
+        }
+    }
+
     if (const auto pending = runs.unconfirmed()) {
         for (const peacock::AttemptRecord& attempt : *pending) {
             const auto run = runs.run(attempt.runId);
             if (!run || !run->has_value() || (*run)->cancelRequested) {
                 continue;  // a cancellation settles this attempt in the last step
             }
-            const auto reply = client.post("/runs/" + attempt.attemptId + "/start", (*run)->specJson);
-            if (!handleStartReply(runs, attempt, reply)) {
-                break;
+            FleetMember* member = findMember(fleet, attempt.agentId);
+            if (member == nullptr || excluded[attempt.agentId]) {
+                continue;
             }
+            (void)handleStartReply(runs, attempt,
+                                   member->client->post("/runs/" + attempt.attemptId + "/start", (*run)->specJson));
         }
     }
 
-    if (const auto queue = runs.queued()) {
-        for (const peacock::RunRecord& run : *queue) {
+    const auto queue = runs.queued();
+    if (!queue) {
+        std::fprintf(stderr, "dispatch: cannot read the queue: %s\n", queue.error().c_str());
+        return;
+    }
+    for (const peacock::RunRecord& run : *queue) {
+        peacock::Requirements requirements;
+        requirements.os = run.requiredOs;
+        requirements.tags = run.requiredTags;
+        requirements.ramMb = run.ramMb;
+        if (!peacock::satisfiable(view, requirements)) {
+            (void)runs.setQueuedReason(run.runId, "UNSATISFIABLE");
+            continue;
+        }
+        bool placed = false;
+        for (const std::string& agentId : peacock::rankCandidates(view, requirements)) {
+            FleetMember* member = findMember(fleet, agentId);
+            if (member == nullptr) {
+                continue;
+            }
             const auto attempt = runs.beginAttempt(run.runId, agentId, epochMilliseconds());
             if (!attempt) {
-                continue;  // no longer queued (cancelled meanwhile)
+                break;  // no longer queued: cancelled meanwhile
             }
-            const auto reply = client.post("/runs/" + attempt->attemptId + "/start", run.specJson);
-            if (!handleStartReply(runs, *attempt, reply)) {
-                break;
+            const Start outcome = handleStartReply(
+                runs, *attempt, member->client->post("/runs/" + attempt->attemptId + "/start", run.specJson));
+            if (outcome == Start::Refused) {
+                noRoom(view, fleet, agentId);
+                continue;  // this machine is full now: the next candidate gets the run
             }
+            placed = true;
+            if (outcome == Start::Accepted) {
+                takeCapacity(view, agentId, run.ramMb);
+            } else {
+                // Unknown outcome: this agent gets nothing more this round; the attempt is resent later.
+                noRoom(view, fleet, agentId);
+            }
+            break;
+        }
+        if (!placed) {
+            (void)runs.setQueuedReason(run.runId, "NO_CAPACITY");
         }
     }
 
     if (const auto cancels = runs.attemptsToCancel()) {
         for (const peacock::AttemptRecord& attempt : *cancels) {
-            const auto reply = client.post("/runs/" + attempt.attemptId + "/cancel", "{}");
+            FleetMember* member = findMember(fleet, attempt.agentId);
+            if (member == nullptr || excluded[attempt.agentId]) {
+                continue;
+            }
+            const auto reply = member->client->post("/runs/" + attempt.attemptId + "/cancel", "{}");
             if (!reply) {
                 std::fprintf(stderr, "cancel %s: agent unreachable: %s\n", attempt.attemptId.c_str(),
                              reply.error().message.c_str());
@@ -713,6 +980,24 @@ void dispatchRound(peacock::RunStore& runs, const peacock::AgentClient& client, 
             }
         }
     }
+}
+
+/**
+ * @brief Splits HOST:PORT at the last colon.
+ */
+bool splitHostPort(const std::string& text, std::string& host, int& port) {
+    const auto colon = text.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= text.size()) {
+        return false;
+    }
+    char* end = nullptr;
+    const long number = std::strtol(text.c_str() + colon + 1, &end, 10);
+    if (*end != '\0' || number < 1 || number > 65535) {
+        return false;
+    }
+    host = text.substr(0, colon);
+    port = static_cast<int>(number);
+    return true;
 }
 
 /**
@@ -790,20 +1075,30 @@ int main(int argc, char** argv) {
         return 1;
     }
     peacock::RunStore& runs = **runsOpened;
-    std::optional<peacock::AgentClient> agentClient;
-    if (!options.agentAddress.empty()) {
-        const auto colon = options.agentAddress.rfind(':');
-        if (colon == std::string::npos) {
-            std::fprintf(stderr, "--agent must be HOST:PORT\n");
+    Fleet fleet;
+    for (const auto& [id, address] : options.agents) {
+        std::string host;
+        int port = 0;
+        if (!splitHostPort(address, host, port)) {
+            std::fprintf(stderr, "--agent %s=%s: the address must be HOST:PORT\n", id.c_str(), address.c_str());
             return 2;
         }
+        for (const auto& existing : fleet) {
+            if (existing->id == id) {
+                std::fprintf(stderr, "--agent %s is given twice\n", id.c_str());
+                return 2;
+            }
+        }
         peacock::AgentEndpoint endpoint;
-        endpoint.host = options.agentAddress.substr(0, colon);
-        endpoint.port = std::atoi(options.agentAddress.c_str() + colon + 1);
+        endpoint.host = host;
+        endpoint.port = port;
         endpoint.caPath = options.agentCaPath;
         endpoint.certPath = options.agentCertPath;
         endpoint.keyPath = options.agentKeyPath;
-        agentClient.emplace(endpoint);
+        auto member = std::make_unique<FleetMember>();
+        member->id = id;
+        member->client = std::make_unique<peacock::AgentClient>(endpoint);
+        fleet.push_back(std::move(member));
     }
 
     Journals journals{options.journalDir};
@@ -1025,6 +1320,97 @@ int main(int argc, char** argv) {
                         "application/json");
     });
 
+    server.Get("/agents", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!sameSecret(bearerToken(req), *adminSecret)) {
+            sendError(res, 401, "operator token required");
+            return;
+        }
+        const std::int64_t now = epochMilliseconds();
+        struct Row {
+            std::string id;
+            peacock::AgentCapacity capacity;
+            std::int64_t lastSeenMs = 0;
+            bool reachable = false;
+        };
+        std::vector<Row> rows;
+        {
+            std::lock_guard<std::mutex> lock(g_fleetMutex);
+            for (const auto& member : fleet) {
+                rows.push_back(Row{member->id, member->capacity, member->lastSeenMs,
+                                   isReachable(*member, now, options.silenceMilliseconds)});
+            }
+        }
+        std::string out = "[";
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const Row& row = rows[i];
+            // Revoked and declared-dead agents are permanent states; UNREACHABLE is the only one that heals.
+            const bool revoked = runs.agentRevoked(row.id).value_or(false);
+            const bool excluded = runs.agentExcluded(row.id).value_or(false);
+            const char* state = revoked ? "REVOKED" : excluded ? "DECLARED_DEAD" : row.reachable ? "ONLINE" : "UNREACHABLE";
+            std::string tags = "[";
+            for (std::size_t t = 0; t < row.capacity.tags.size(); ++t) {
+                if (t > 0) {
+                    tags += ",";
+                }
+                tags += jsonQuote(row.capacity.tags[t]);
+            }
+            tags += "]";
+            if (i > 0) {
+                out += ",";
+            }
+            out += std::format(
+                R"({{"agentId":{},"state":"{}","lastSeenMs":{},"os":{},"cpuLoad":{:.2f},"ramTotalMb":{},"ramFreeMb":{},"slotsFree":{},"tags":{}}})",
+                jsonQuote(row.id), state, row.lastSeenMs, jsonQuote(row.capacity.os), row.capacity.cpuLoad,
+                row.capacity.ramTotalMb, row.capacity.ramFreeMb, row.capacity.slotsFree, tags);
+        }
+        out += "]";
+        res.set_content(out, "application/json");
+    });
+
+    server.Post(R"(/agents/([^/]+)/declare-dead)", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!sameSecret(bearerToken(req), *adminSecret)) {
+            sendError(res, 401, "operator token required");
+            return;
+        }
+        const std::string id = req.matches[1];
+        const std::string actor = req.get_header_value("X-Operator");
+        if (!peacock::isValidAgentId(actor)) {
+            sendError(res, 400, "header X-Operator is required: who declares the agent dead");
+            return;
+        }
+        const auto fields = stringMembers(req.body, {"reason"});
+        if (!fields || fields->at("reason").empty()) {
+            sendError(res, 400, "body needs a non-empty reason");
+            return;
+        }
+        std::int64_t lastSeen = 0;
+        bool known = false;
+        {
+            std::lock_guard<std::mutex> lock(g_fleetMutex);
+            if (FleetMember* member = findMember(fleet, id); member != nullptr) {
+                known = true;
+                lastSeen = member->lastSeenMs;
+            }
+        }
+        if (!known) {
+            sendError(res, 404, "unknown agent");
+            return;
+        }
+        const std::int64_t now = epochMilliseconds();
+        if (lastSeen > 0 && now - lastSeen <= options.silenceMilliseconds) {
+            sendError(res, 409, "the agent is still reachable: it can be declared dead only when UNREACHABLE");
+            return;
+        }
+        const auto settled = runs.declareAgentDead(id, actor, fields->at("reason"), now, options.maxAttempts);
+        if (!settled) {
+            sendError(res, 500, settled.error());
+            return;
+        }
+        res.set_content(R"({"agentId":)" + jsonQuote(id) + R"(,"state":"DECLARED_DEAD","settledRuns":)" +
+                            std::to_string(*settled) + "}",
+                        "application/json");
+    });
+
     if (!server.bind_to_port(kHost, options.port)) {
         std::fprintf(stderr, "cannot bind %s:%d\n", kHost, options.port);
         return 1;
@@ -1036,13 +1422,13 @@ int main(int argc, char** argv) {
 
     std::thread serving([&server] { server.listen_after_bind(); });
     // Dispatch loop: sends queued runs to the agent, once per interval, until shutdown.
-    std::thread dispatcher([&runs, &agentClient, &options] {
+    std::thread dispatcher([&runs, &fleet, &options] {
         while (g_shutdownRequested == 0) {
             for (long waited = 0; waited < options.dispatchMilliseconds && g_shutdownRequested == 0; waited += 50) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
-            if (g_shutdownRequested == 0 && agentClient) {
-                dispatchRound(runs, *agentClient, options.agentId);
+            if (g_shutdownRequested == 0) {
+                dispatchRound(runs, fleet, options);
             }
         }
     });
