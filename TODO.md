@@ -56,8 +56,8 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Approvazione delle scelte della specifica (sezione 8), approvate in chat ("Ok tutte"): agente senza coda con `503 NO_CAPACITY`; template solo sul centrale; capacità per polling; `peacock_dispatch` verso il centrale; `runId` e `attemptId = <runId>-a<n>`; database `--runs-db` separato.
 - [x] Fase A: registro dei run (`peacock::RunStore`, SQLite in `--runs-db`), `POST /runs`, `GET /runs/{runId}`, cancel, scheduler su un agente (`--agent`), agente senza coda con `503 NO_CAPACITY`. Test: `run_store` (47 controlli), `central_runs`, `agent_e2e`, `agent_failed_launch`, `dispatch_mtls`. Non ancora sul centrale: invecchiamento, backfill, prenotazione.
 - [x] Stato `AGENT_REVOKED` per tentativi e run dell'agente revocato (`POST /revoke` in modalità `kid`): finale, nessun reinvio, il dispatch smette di inviare a quell'agente. Test: sezione 6 di `tests/central_runs.sh`.
-- [ ] Fase B: `GET /capacity` sull'agente, polling dal centrale, matching e ranking multi-agente.
-- [ ] Fase C: retry e `DECLARED_DEAD` sul dispatcher.
+- [x] Fase B: `GET /capacity` sull'agente, polling dal centrale, matching e ranking multi-agente. Test: `placement` (unitario), `central_fleet` (integrazione).
+- [x] Fase C: retry globale (`--max-attempts`) e `DECLARED_DEAD` con l'operatore. Restano i retry per template e per job.
 
 ## Dipendenze da TK4CPP
 
@@ -78,11 +78,11 @@ non ha commit oltre `main`. Peacock include headers TK4CPP in `src/agent/main.cp
 - [ ] Ack con gap detection.
 - [x] Specifica della macchina a stati dei tentativi: `docs/Peacock-macchina-a-stati.md` (bozza, da approvare).
 - [ ] Specifica della macchina a stati dei run sul dispatcher, come specifica separata prima del codice.
-- [ ] Comando dell'operatore `DECLARED_DEAD` con attore e motivazione persistiti.
-- [ ] Timeout di silenzio (valore iniziale 2 ore, da calibrare).
-- [ ] Matching macchina/job su sistema operativo, risorse e tag amministratore.
-- [ ] Ranking tra le macchine idonee: CPU meno carica, poi RAM libera maggiore.
-- [ ] Retry a tre livelli (globale, template, job) e rifiuto delle sottomissioni senza stima RAM.
+- [x] Comando dell'operatore `DECLARED_DEAD` con attore e motivazione persistiti (`POST /agents/{id}/declare-dead`, tabella `dead_agents`).
+- [x] Timeout di silenzio (`--silence-ms`, valore iniziale 2 ore). Da calibrare su run reali.
+- [x] Matching macchina/job su sistema operativo, risorse e tag amministratore.
+- [x] Ranking tra le macchine idonee: CPU meno carica, poi RAM libera maggiore.
+- [ ] Retry a tre livelli (globale, template, job). Fatto il globale (`--max-attempts`); il rifiuto delle sottomissioni senza stima RAM c'è già dal parser dei template. Restano template e job.
 - [ ] Politica di concorrenza e latenza del centrale, con benchmark su N agenti che inviano cambi di stato in tempo reale.
 
 ## Verifica risorse e template

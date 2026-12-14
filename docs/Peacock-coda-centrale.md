@@ -146,7 +146,7 @@ calibrare) è `UNREACHABLE`, e i suoi tentativi non si riassegnano finché non c
 - Licenze: nessuna contabilità, come da design (sezione 7).
 - Autorizzazione per identità del client: resta una voce aperta in TODO.
 
-## 9. Note di implementazione della fase A
+## 11. Note di implementazione della fase A
 
 Queste precisazioni nascono dall'implementazione e completano la specifica approvata; dove differiscono, vale questa sezione.
 
@@ -175,3 +175,28 @@ Queste precisazioni nascono dall'implementazione e completano la specifica appro
 - **Agente revocato.** Con la revoca `kid`, il centrale marca i tentativi non finiti dell'agente e i run
   `DISPATCHED` come `AGENT_REVOKED`, stato finale. Il run non viene rimandato a un altro agente: il job può
   ancora girare sull'agente revocato e non viene fermato dal centrale. I run `QUEUED` restano in coda.
+
+## 12. Note di implementazione delle fasi B e C
+
+- **Capacità.** Ogni agente risponde a `GET /capacity` con `os`, `cores`, `cpuLoad` (media di un minuto da
+  `/proc/loadavg`), `ramTotalMb`, `ramFreeMb` (memoria libera dopo il margine e i job occupati: è il valore che
+  l'ammissione confronta), `slotsFree` e `tags` (`--tags` sull'agente). Il centrale la chiede ogni `--capacity-ms`.
+- **Requisiti.** Il template può dichiarare `"requirements":{"os","tags"}`. Il centrale li tiene; non sono inviati
+  all'agente, la cui specifica resta la stessa.
+- **Ranking.** Idoneità: agente raggiungibile, non revocato né dichiarato morto, sistema operativo e tag, slot libero,
+  memoria libera. Ordine: `cpuLoad` crescente, `ramFreeMb` decrescente, `agentId`. Pura, senza I/O.
+- **Motivi di attesa.** `UNSATISFIABLE` se nessun agente noto potrebbe mai prendere il run (sistema operativo, tag o
+  memoria totale), `NO_CAPACITY` se aspetta spazio. Il motivo è letto con `GET /runs/{runId}`.
+- **Scelta della macchina e rifiuti.** Un `503` di un agente chiude il tentativo come `REFUSED` e il run prova la
+  macchina successiva nello stesso ciclo. Una macchina piena riceve `slotsFree = 0` nella vista del ciclo e nella
+  flotta fino al prossimo poll, così non viene interrogata a ogni tick. Questo è più della regola della specifica
+  (che rimette il run in coda al primo rifiuto): il run cerca prima le altre macchine idonee.
+- **Silenzio.** `UNREACHABLE` dopo `--silence-ms` senza una risposta valida di capacità. I tentativi di un agente
+  `UNREACHABLE` restano `DISPATCHED` e vengono rinviati con lo stesso `attemptId` se l'agente torna: non sono riassegnati.
+- **Dichiarazione di morte.** `POST /agents/{agentId}/declare-dead` con header `X-Operator` (chi decide) e corpo
+  `{"reason"}`. Rifiutata con `409` se l'agente ha risposto entro `--silence-ms`: la specifica chiede terminazione
+  confermata prima di riassegnare, e un agente raggiungibile non si può verificare dal centrale. Il run passa a
+  `QUEUED` con `retries + 1` se `retries + 1 < --max-attempts`, altrimenti a `INFRA`.
+- **Cosa resta aperto.** Retry per template e per job; calibrazione dei timeout su carico reale; un agente
+  dichiarato morto che riappare non viene riabilitato da nessun comando; la politica di concorrenza e la latenza con
+  molti agenti non sono state misurate.

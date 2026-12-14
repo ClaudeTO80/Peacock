@@ -19,7 +19,8 @@ namespace db = TK4CPP::DB;
 /// Attempt states after which the attempt never changes again.
 bool isFinalAttemptState(std::string_view state) {
     return state == "TERMINATED" || state == "CANCELLED" || state == "START_FAIL" || state == attempt_state::kRefused ||
-           state == attempt_state::kRejected || state == attempt_state::kAgentRevoked;
+           state == attempt_state::kRejected || state == attempt_state::kAgentRevoked ||
+           state == attempt_state::kDeclaredDead;
 }
 
 std::string dbFailure(std::string_view what, const db::Error& error) {
@@ -42,7 +43,24 @@ std::int64_t intOf(const db::Value& value) {
 }
 
 constexpr const char* kRunColumns =
-    "run_id, submission_id, spec_json, ram_mb, priority, submitted_ms, state, reason, cancel_requested";
+    "run_id, submission_id, spec_json, ram_mb, priority, submitted_ms, state, reason, cancel_requested, required_os, "
+    "required_tags, retries";
+
+/// SQL list of the attempt states after which the attempt never changes; keep it equal to isFinalAttemptState.
+constexpr const char* kFinalAttemptSql =
+    "'TERMINATED','CANCELLED','START_FAIL','REFUSED','REJECTED','AGENT_REVOKED','DECLARED_DEAD'";
+
+/// Tags are stored joined by '\n'; the template parser rejects tags that contain it.
+std::string joinTags(const std::vector<std::string>& tags) {
+    std::string out;
+    for (std::size_t i = 0; i < tags.size(); ++i) {
+        if (i > 0) {
+            out += '\n';
+        }
+        out += tags[i];
+    }
+    return out;
+}
 constexpr const char* kAttemptColumns = "attempt_id, run_id, number, agent_id, state, confirmed";
 
 RunRecord toRun(const std::vector<db::Value>& row) {
@@ -56,6 +74,17 @@ RunRecord toRun(const std::vector<db::Value>& row) {
     run.state = textOf(row[6]);
     run.reason = textOf(row[7]);
     run.cancelRequested = intOf(row[8]) != 0;
+    run.requiredOs = textOf(row[9]);
+    const std::string joined = textOf(row[10]);
+    for (std::size_t start = 0; start < joined.size();) {
+        const std::size_t end = joined.find('\n', start);
+        const std::size_t stop = end == std::string::npos ? joined.size() : end;
+        if (stop > start) {
+            run.requiredTags.push_back(joined.substr(start, stop - start));
+        }
+        start = stop + 1;
+    }
+    run.retries = intOf(row[11]);
     return run;
 }
 
@@ -109,7 +138,10 @@ std::expected<std::unique_ptr<RunStore>, std::string> RunStore::open(const std::
         " submitted_ms INTEGER NOT NULL,"
         " state TEXT NOT NULL,"
         " reason TEXT NOT NULL DEFAULT '',"
-        " cancel_requested INTEGER NOT NULL DEFAULT 0)",
+        " cancel_requested INTEGER NOT NULL DEFAULT 0,"
+        " required_os TEXT NOT NULL DEFAULT '',"
+        " required_tags TEXT NOT NULL DEFAULT '',"
+        " retries INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS attempts ("
         " attempt_id TEXT PRIMARY KEY,"
         " run_id TEXT NOT NULL,"
@@ -119,6 +151,11 @@ std::expected<std::unique_ptr<RunStore>, std::string> RunStore::open(const std::
         " confirmed INTEGER NOT NULL DEFAULT 0,"
         " started_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS revoked_agents (agent_id TEXT PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS dead_agents ("
+        " agent_id TEXT PRIMARY KEY,"
+        " actor TEXT NOT NULL,"
+        " reason TEXT NOT NULL,"
+        " declared_ms INTEGER NOT NULL)",
     };
     for (const char* statement : schema) {
         if (auto r = conn->execute(statement); !r) {
@@ -155,14 +192,17 @@ std::expected<Submitted, std::string> RunStore::submit(std::string_view submissi
     created.runId = "run-" + newIdentifier();
     created.created = true;
     auto inserted = conn_->execute(
-        "INSERT INTO runs (run_id, submission_id, spec_json, ram_mb, priority, submitted_ms, state, reason, cancel_requested)"
-        " VALUES (:run, :sub, :spec, :ram, :prio, :at, 'QUEUED', '', 0)",
+        "INSERT INTO runs (run_id, submission_id, spec_json, ram_mb, priority, submitted_ms, state, reason, "
+        "cancel_requested, required_os, required_tags, retries)"
+        " VALUES (:run, :sub, :spec, :ram, :prio, :at, 'QUEUED', '', 0, :os, :tags, 0)",
         {{"run", created.runId},
          {"sub", std::string(submissionId)},
          {"spec", spec},
          {"ram", job.ramMb},
          {"prio", job.priority},
-         {"at", nowMs}});
+         {"at", nowMs},
+         {"os", job.requiredOs},
+         {"tags", joinTags(job.requiredTags)}});
     if (!inserted) {
         return std::unexpected(dbFailure("insert run", inserted.error()));
     }
@@ -332,8 +372,7 @@ std::expected<void, std::string> RunStore::revokeAgent(std::string_view agentId)
     return inTransaction(*conn_, [&]() -> std::expected<void, std::string> {
         const std::string id(agentId);
         // Unfinished attempts only: a final attempt keeps its state.
-        const char* unfinished =
-            "agent_id = :a AND state NOT IN ('TERMINATED','CANCELLED','START_FAIL','REFUSED','REJECTED','AGENT_REVOKED')";
+        const std::string unfinished = std::string("agent_id = :a AND state NOT IN (") + kFinalAttemptSql + ")";
         if (auto r = conn_->execute("INSERT OR IGNORE INTO revoked_agents (agent_id) VALUES (:a)", {{"a", id}}); !r) {
             return std::unexpected(dbFailure("record revocation", r.error()));
         }
@@ -361,6 +400,75 @@ std::expected<bool, std::string> RunStore::agentRevoked(std::string_view agentId
         return std::unexpected(dbFailure("read revocation", rows.error()));
     }
     return !rows->rows.empty();
+}
+
+std::expected<std::size_t, std::string> RunStore::declareAgentDead(std::string_view agentId, std::string_view actor,
+                                                                   std::string_view reason, std::int64_t nowMs,
+                                                                   std::int64_t maxAttempts) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::size_t settled = 0;
+    const auto done = inTransaction(*conn_, [&]() -> std::expected<void, std::string> {
+        const std::string id(agentId);
+        const std::string unfinished = std::string("agent_id = :a AND state NOT IN (") + kFinalAttemptSql + ")";
+        if (auto r = conn_->execute(
+                "INSERT OR IGNORE INTO dead_agents (agent_id, actor, reason, declared_ms) VALUES (:a, :actor, :why, :at)",
+                {{"a", id}, {"actor", std::string(actor)}, {"why", std::string(reason)}, {"at", nowMs}});
+            !r) {
+            return std::unexpected(dbFailure("record declaration", r.error()));
+        }
+        auto rows = conn_->query(std::string("SELECT run_id, retries FROM runs WHERE state = 'DISPATCHED' AND run_id IN "
+                                             "(SELECT run_id FROM attempts WHERE ") + unfinished + ")",
+                                 {{"a", id}});
+        if (!rows) {
+            return std::unexpected(dbFailure("read runs of the agent", rows.error()));
+        }
+        for (const auto& row : rows->rows) {
+            const std::int64_t retries = intOf(row[1]) + 1;
+            const bool again = retries < maxAttempts;
+            if (auto r = conn_->execute(
+                    "UPDATE runs SET state = :s, reason = :why, retries = :n WHERE run_id = :r",
+                    {{"s", std::string(again ? "QUEUED" : "INFRA")},
+                     {"why", std::string(again ? "AGENT_DECLARED_DEAD" : "agent declared dead")},
+                     {"n", retries},
+                     {"r", textOf(row[0])}});
+                !r) {
+                return std::unexpected(dbFailure("settle run", r.error()));
+            }
+            ++settled;
+        }
+        if (auto r = conn_->execute(std::string("UPDATE attempts SET state = 'DECLARED_DEAD' WHERE ") + unfinished,
+                                    {{"a", id}});
+            !r) {
+            return std::unexpected(dbFailure("settle attempts", r.error()));
+        }
+        return {};
+    });
+    if (!done) {
+        return std::unexpected(done.error());
+    }
+    return settled;
+}
+
+std::expected<bool, std::string> RunStore::agentExcluded(std::string_view agentId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto rows = conn_->query(
+        "SELECT (SELECT COUNT(*) FROM revoked_agents WHERE agent_id = :a) + "
+        "(SELECT COUNT(*) FROM dead_agents WHERE agent_id = :a)",
+        {{"a", std::string(agentId)}});
+    if (!rows) {
+        return std::unexpected(dbFailure("read exclusions", rows.error()));
+    }
+    return !rows->rows.empty() && intOf(rows->rows.front()[0]) > 0;
+}
+
+std::expected<void, std::string> RunStore::setQueuedReason(std::string_view runId, std::string_view reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto r = conn_->execute("UPDATE runs SET reason = :why WHERE run_id = :r AND state = 'QUEUED'",
+                                {{"why", std::string(reason)}, {"r", std::string(runId)}});
+        !r) {
+        return std::unexpected(dbFailure("set reason", r.error()));
+    }
+    return {};
 }
 
 std::expected<std::string, std::string> RunStore::requestCancel(std::string_view runId) {

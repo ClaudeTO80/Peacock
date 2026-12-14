@@ -106,7 +106,7 @@ start_central() {
         --client-ca "$TMP/ca.pem" --journal-dir "$TMP/journal" --drop-replies 0 \
         --db "$TMP/trust.db" --admin-token-file "$TMP/admin-token" \
         --runs-db "$TMP/runs.db" --templates-dir "$TMP/templates" \
-        --agent-id node-a --agent "127.0.0.1:$AGENT_PORT" --agent-ca "$TMP/agent.pem" \
+        --agent "node-a=127.0.0.1:$AGENT_PORT" --agent-ca "$TMP/agent.pem" \
         --agent-cert "$TMP/client.pem" --agent-key "$TMP/client-key.pem" --dispatch-ms 200 \
         >>"$TMP/central.log" 2>&1 &
     CENTRAL_PID=$!

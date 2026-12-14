@@ -275,7 +275,7 @@ std::expected<JobSpec, JobSpecError> expandTemplate(const JsonObject& request,
     }
     const JsonObject& definition = templateRef->get();
 
-    if (auto ok = rejectUnknown(definition, {"command", "args", "workdir", "options", "allowInputArgs", "ramMb", "priority"},
+    if (auto ok = rejectUnknown(definition, {"command", "args", "workdir", "options", "allowInputArgs", "ramMb", "priority", "requirements"},
                                 "template file ");
         !ok) {
         return std::unexpected(ok.error());
@@ -338,6 +338,29 @@ std::expected<JobSpec, JobSpecError> expandTemplate(const JsonObject& request,
     JobSpec spec;
     spec.ramMb = *ramMb;
     spec.priority = *priority;
+    // requirements tells the dispatcher where the job may run. Optional; the agent never receives it.
+    if (auto found = definition.find("requirements"); found != definition.end()) {
+        const auto requirementsRef = found->second.asObject();
+        if (!requirementsRef) {
+            return std::unexpected(reject("template " + **name + " " + **version + " requirements must be an object"));
+        }
+        const JsonObject& requirements = requirementsRef->get();
+        if (auto ok = rejectUnknown(requirements, {"os", "tags"}, "template file requirements "); !ok) {
+            return std::unexpected(ok.error());
+        }
+        const auto os = optionalString(requirements, "os", "template file requirements ");
+        const auto tags = stringArray(requirements, "tags", "template file requirements ");
+        if (!os || !tags) {
+            return std::unexpected(!os ? os.error() : tags.error());
+        }
+        spec.requiredOs = os->value_or("");
+        for (const std::string& tag : *tags) {
+            if (tag.empty() || tag.find('\n') != std::string::npos) {
+                return std::unexpected(reject("template " + **name + " " + **version + " requirements.tags must not be empty or contain newlines"));
+            }
+        }
+        spec.requiredTags = *tags;
+    }
     spec.command = **command;
     for (const std::string& arg : *args) {
         const auto expanded = substitute(arg, values);

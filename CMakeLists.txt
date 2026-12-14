@@ -84,7 +84,7 @@ target_link_libraries(peacock_trust PUBLIC TK4CPP::JWT TK4CPP::Crypto TK4CPP::DB
 target_compile_options(peacock_trust PRIVATE -Wall -Wextra -Wpedantic)
 
 # The dispatcher's runs and attempts: queue, dispatch and transition rules, kept in a database.
-add_library(peacock_runs STATIC src/central/RunStore.cpp)
+add_library(peacock_runs STATIC src/central/RunStore.cpp src/central/Placement.cpp)
 target_include_directories(peacock_runs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(peacock_runs PUBLIC TK4CPP::DB peacock_core)
 target_compile_options(peacock_runs PRIVATE -Wall -Wextra -Wpedantic)
@@ -133,6 +133,11 @@ if(PEACOCK_BUILD_TESTS)
     target_link_libraries(peacock_run_store_tests PRIVATE peacock_runs)
     target_compile_options(peacock_run_store_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME run_store COMMAND peacock_run_store_tests)
+
+    add_executable(peacock_placement_tests tests/placement_test.cpp)
+    target_link_libraries(peacock_placement_tests PRIVATE peacock_runs)
+    target_compile_options(peacock_placement_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME placement COMMAND peacock_placement_tests)
 
     add_executable(peacock_event_journal_tests tests/event_journal_test.cpp)
     target_link_libraries(peacock_event_journal_tests PRIVATE peacock_core)
@@ -187,6 +192,13 @@ if(PEACOCK_BUILD_TESTS)
                              $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>
                              $<TARGET_FILE:peacock_central> $<TARGET_FILE:peacock_dispatch>)
             set_tests_properties(central_runs PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+        if(PEACOCK_BUILD_CENTRAL AND PEACOCK_BUILD_DISPATCH)
+            add_test(NAME central_fleet
+                     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/central_fleet.sh
+                             $<TARGET_FILE:peacock_agent> $<TARGET_FILE:peacock_wrapper>
+                             $<TARGET_FILE:peacock_central> $<TARGET_FILE:peacock_dispatch>)
+            set_tests_properties(central_fleet PROPERTIES SKIP_RETURN_CODE 77)
         endif()
         if(PEACOCK_BUILD_DISPATCH)
             add_test(NAME dispatch_mtls

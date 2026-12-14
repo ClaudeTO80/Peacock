@@ -139,9 +139,21 @@ quando il centrale apre il tentativo `<runId>-a<n>` verso l'agente; se l'agente 
 tentativo è chiuso come `REFUSED` e il run torna `QUEUED`. Un lancio fallito (`START_FAIL`) rimette il run in coda
 fino a `--max-start-failures` tentativi (default 3), poi `INFRA`.
 
-Non ancora sul centrale, previsti nelle fasi successive: invecchiamento della priorità, backfill, prenotazione
-dei job grandi, scelta tra più agenti. Lo scheduler dell'agente (`src/Scheduler.cpp`, con i test `queue`) resta
-nel codice, ma con l'ammissione solo-se-parte la coda dell'agente non accumula più job.
+Fase B: il centrale tiene la capacità di ogni agente, letta con `GET /capacity` ogni `--capacity-ms` (default 2000).
+Un run va sulla macchina idonea con il miglior ranking: sistema operativo e tag richiesti dal template
+(`"requirements":{"os":"linux","tags":["gpu"]}`, non inviati all'agente), memoria e slot liberi, poi carico CPU
+più basso, poi più RAM libera (`src/central/Placement.cpp`, testato da `placement`). Un run che nessun agente potrà
+mai prendere è `QUEUED` con motivo `UNSATISFIABLE`; uno che aspetta spazio ha motivo `NO_CAPACITY`. Un agente che
+non risponde per `--silence-ms` (default 2 ore) è `UNREACHABLE` e non riceve run.
+
+Fase C: `--max-attempts` (default 3) limita i tentativi di un run. Un operatore può dichiarare morto un agente
+`UNREACHABLE` con `POST /agents/{agentId}/declare-dead` (header `X-Operator`, motivazione nel corpo): i tentativi
+non finiti di quell'agente diventano `DECLARED_DEAD` (finale), e ogni run che servivano torna `QUEUED` con un tentativo
+in più, o `INFRA` se non ne ha più. Un agente raggiungibile non può essere dichiarato morto (`409`), perché il job
+potrebbe girare ancora. Restano aperti: retry per template e per job, calibrazione dei timeout su carico reale.
+
+Lo scheduler dell'agente (`src/Scheduler.cpp`, con i test `queue`) resta nel codice, ma con l'ammissione
+solo-se-parte la coda dell'agente non accumula più job.
 
 I valori di default sono ragionevoli ma non misurati. `ramMb` è una stima dichiarata dal template; l'agente non la
 verifica a runtime.
@@ -217,8 +229,9 @@ Ricevitore degli eventi (porta predefinita 9443). Il token dell'operatore è un 
 ./build/peacock_central 9443 --cert central.pem --key central-key.pem --client-ca client-ca.pem \
     --admin-token-file admin.token --db trust.db [--revocation kid|jti] [--journal-dir peacock-journal] \
     [--runs-db peacock-runs.db] [--templates-dir peacock-templates] \
-    [--agent-id node-a --agent 127.0.0.1:8080 --agent-ca cert.pem --agent-cert central-client.pem \
-     --agent-key central-client-key.pem] [--dispatch-ms 1000] [--max-start-failures 3]
+    [--agent node-a=127.0.0.1:8080 [--agent node-b=127.0.0.1:8081 ...] --agent-ca cert.pem \
+     --agent-cert central-client.pem --agent-key central-client-key.pem] \
+    [--dispatch-ms 1000] [--capacity-ms 2000] [--silence-ms 7200000] [--max-attempts 3] [--max-start-failures 3]
 # l'operatore consente un agente (409/403 finché non lo fa):
 curl --cacert central.pem --cert operator.pem --key operator-key.pem -X POST https://127.0.0.1:9443/allow \
      -H "Authorization: Bearer $(cat admin.token)" -H 'Content-Type: application/json' -d '{"agentId":"node-a"}'
@@ -239,7 +252,7 @@ Agente che riceve dal centrale (i certificati `--central-*` sono quelli del clie
 ./build/peacock_agent 8080 --cert cert.pem --key key.pem --client-ca client-ca.pem \
     --agent-id node-a --central 127.0.0.1:9443 --central-ca central.pem \
     --central-cert agent.pem --central-key agent-key.pem [--identity-dir peacock-identity] \
-    [--events-file peacock-events.log]
+    [--events-file peacock-events.log] [--tags gpu,fast-disk]
 ```
 
 Il certificato del server deve avere `127.0.0.1` come SAN per essere accettato da curl su quell'indirizzo
@@ -279,6 +292,7 @@ del 12 dicembre 2026, sul ramo `fix/agent-launch-durability` (commit `2a3ffed`),
 | Stato corrente, 13 dicembre 2026, ramo `docs/macchina-a-stati` su `main` (`1823520`), TK4CPP `b0393e2`, GCC 13.3, Debug, `-Werror`, Ninja (eseguito per questa riga) | build OK senza warning; `ctest` 17/17 passati: sei test unitari (`event_log`, `run_registry`, `attempt_recovery`, `job_spec`, `queue`, `event_journal`), `wrapper_smoke` e dieci test di integrazione (`agent_late_start`, `agent_responsive`, `agent_e2e`, `agent_cancel_early`, `agent_launch_backlog`, `agent_late_wrapper_restart`, `agent_mtls`, `agent_events`, `agent_trust`, `dispatch_mtls`). ASan, UBSan e ThreadSanitizer non rieseguiti su questo ramo |
 | 13 dicembre 2026, `main` (`e1f19c3`), TK4CPP `b0393e2`, GCC 13.3, Debug, Ninja | build OK; `ctest` 17/17 passati, compresi `agent_events` (agente reale, enrollment e token su `/events`, consegna con risposte perse e riavvii), `agent_trust` (enrollment, token falsi → `401`, revoca `kid` e `jti` che sopravvive ai riavvii, DB con modalità diversa rifiutato) e `dispatch_mtls`. Non rieseguiti ASan e ThreadSanitizer su questo ramo |
 | 13 dicembre 2026, ramo `feat/coda-centrale-fase-a` (da `main` `3bb2be6`), TK4CPP `b0393e2`, GCC 13.3, Debug, `-Werror`, Ninja (eseguito per questa riga) | build OK senza warning; `ctest` 19/19 passati, con i nuovi `run_store` (47 controlli, 0 falliti), `central_runs` (sottomissione idempotente e conflitto `409`; con un solo slot il secondo run riceve `503 NO_CAPACITY`, resta in coda e parte quando il primo finisce; annullamento in coda e in esecuzione; riavvio del centrale con stati conservati; `404` e `409`), `agent_failed_launch` e `dispatch_mtls` riscritto per il client. ASan, UBSan e ThreadSanitizer non rieseguiti su questo ramo |
+| 14 dicembre 2026, ramo `feat/coda-fase-b-c` (da `feat/agente-revocato`), GCC 13.3, Debug, `-Werror`, Ninja, build pulita | build OK senza warning; `ctest` 21/21 passati, con i nuovi `placement` (17 controlli, 0 falliti) e `central_fleet` (due agenti: tag e sistema operativo, `UNSATISFIABLE`, `NO_CAPACITY`, agente spento, `declare-dead` rifiutato su agente raggiungibile, retry su altro agente; ripetuto quattro volte senza instabilità); `central_runs` con la nuova sintassi `--agent ID=HOST:PORT`. ASan, UBSan e ThreadSanitizer non rieseguiti |
 | Agente end-to-end, HTTPS, certificato con SAN `127.0.0.1` | richieste dirette, `workdir` nella richiesta, opzione con `-`, `inputArgs` non ammessi → `400`; job da template con `exit 2` → `v1 2 EXITED` e stdout registrato; job lungo annullato con `cancel` → `v1 -15 KILLED_BY_REQUEST`, stato `TERMINATED`; secondo `cancel` → `409`; `cancel` su id inesistente → `404`; template con comando inesistente → `500` dopo 5 s e stato `START_FAIL` (versione precedente alla coda: con la coda la risposta è `202` e il fallimento compare come `START_FAIL`, file poi rinominato in `tests/agent_failed_launch.sh`); retry sullo stesso id → `200` senza rilancio; `cancel` su `START_FAIL` → `409`; nessun processo `sleep` residuo |
 | Coda, unit (`queue`) | selezione per punteggio, FIFO a parità, slot, backfill, prenotazione, invecchiamento, contabilità della memoria, parsing di `/proc/meminfo`, round-trip di `attempt.json` |
 | Clang 19, libstdc++, Debug, `-Werror` (verificato il 12 dicembre 2026) | build OK; `ctest` 12/12 passati; ASan + UBSan: `ctest` 12/12, nessun report; ThreadSanitizer: `ctest` 12/12, nessun report |
@@ -317,10 +331,10 @@ include/Peacock/RunStore.hpp         registro dei run e dei tentativi del centra
 src/central/RunStore.cpp             registro su SQLite: run, tentativi, transizioni
 src/wrapper/main.cpp                wrapper distaccato che possiede il job
 tests/                              test unitari (harness minimale): event_log, run_registry, attempt_recovery,
-                                    job_spec, queue, event_journal, run_store; smoke test del wrapper (wrapper_smoke.sh);
+                                    job_spec, queue, event_journal, run_store, placement; smoke test del wrapper (wrapper_smoke.sh);
                                     test di integrazione (script .sh): agent_late_start, agent_responsive, agent_e2e,
                                     agent_cancel_early, agent_failed_launch, agent_late_wrapper_restart, agent_events,
-                                    agent_mtls, agent_trust, central_runs, dispatch_mtls
+                                    agent_mtls, agent_trust, central_runs, central_fleet, dispatch_mtls
 docs/                               documenti di design, formato dei file, specifica della macchina a stati
 3rdParty/cpp-httplib                submodule, tag v0.70.0
 3rdParty/tk4cpp                     submodule TK4CPP (non modificare)
