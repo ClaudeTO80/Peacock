@@ -171,3 +171,7 @@ Queste precisazioni nascono dall'implementazione e completano la specifica appro
 - **Configurazione.** Il template è letto dal centrale (`--templates-dir`); l'agente non ha più `--templates-dir`.
   L'agente è collegato con `--agent HOST:PORT --agent-id ID` e i certificati `--agent-ca`, `--agent-cert`,
   `--agent-key`; `--dispatch-ms` (default 1000) e `--max-start-failures` (default 3).
+
+- **Agente revocato.** Con la revoca `kid`, il centrale marca i tentativi non finiti dell'agente e i run
+  `DISPATCHED` come `AGENT_REVOKED`, stato finale. Il run non viene rimandato a un altro agente: il job può
+  ancora girare sull'agente revocato e non viene fermato dal centrale. I run `QUEUED` restano in coda.

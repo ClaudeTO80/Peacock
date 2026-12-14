@@ -44,6 +44,9 @@ Componenti presenti:
   - `GET /runs/{runId}` — stato del run e dei suoi tentativi (operatore; `404` se non esiste);
   - `POST /runs/{runId}/cancel` — operatore: `200` se il run era in coda (annullato senza toccare l'agente),
     `202` se è già stato inviato e l'annullamento è in corso, `409` se è finito, `404` se non esiste.
+  - `POST /revoke` con `kid` revoca anche l'agente nel registro dei run: i suoi tentativi non finiti e i run
+    `DISPATCHED` diventano `AGENT_REVOKED` (finale). Il job può continuare a girare sull'agente revocato; il run
+    non viene rimandato altrove. I run `QUEUED` restano in coda e non vengono più inviati a quell'agente.
   Un ciclo di dispatch ogni `--dispatch-ms` manda i run in coda all'agente indicato con `--agent`, riprova
   le ammissioni non confermate con lo stesso `attemptId` (`<runId>-a<n>`) e inoltra gli annullamenti.
   La revoca è `kid` (default: si rimuove la chiave dell'agente, quindi tutti i suoi token smettono di valere)
