@@ -55,6 +55,7 @@ Versione corrente: **0.1.0**. Lo stato di ogni voce è riferito a questa version
 - [x] Decisione: la coda dei run vive sul nodo centrale; l'agente ammette solo ciò che può lanciare subito.
 - [x] Approvazione delle scelte della specifica (sezione 8), approvate in chat ("Ok tutte"): agente senza coda con `503 NO_CAPACITY`; template solo sul centrale; capacità per polling; `peacock_dispatch` verso il centrale; `runId` e `attemptId = <runId>-a<n>`; database `--runs-db` separato.
 - [x] Fase A: registro dei run (`peacock::RunStore`, SQLite in `--runs-db`), `POST /runs`, `GET /runs/{runId}`, cancel, scheduler su un agente (`--agent`), agente senza coda con `503 NO_CAPACITY`. Test: `run_store` (47 controlli), `central_runs`, `agent_e2e`, `agent_failed_launch`, `dispatch_mtls`. Non ancora sul centrale: invecchiamento, backfill, prenotazione.
+- [x] Stato `AGENT_REVOKED` per tentativi e run dell'agente revocato (`POST /revoke` in modalità `kid`): finale, nessun reinvio, il dispatch smette di inviare a quell'agente. Test: sezione 6 di `tests/central_runs.sh`.
 - [ ] Fase B: `GET /capacity` sull'agente, polling dal centrale, matching e ranking multi-agente.
 - [ ] Fase C: retry e `DECLARED_DEAD` sul dispatcher.
 

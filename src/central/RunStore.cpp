@@ -19,7 +19,7 @@ namespace db = TK4CPP::DB;
 /// Attempt states after which the attempt never changes again.
 bool isFinalAttemptState(std::string_view state) {
     return state == "TERMINATED" || state == "CANCELLED" || state == "START_FAIL" || state == attempt_state::kRefused ||
-           state == attempt_state::kRejected;
+           state == attempt_state::kRejected || state == attempt_state::kAgentRevoked;
 }
 
 std::string dbFailure(std::string_view what, const db::Error& error) {
@@ -118,6 +118,7 @@ std::expected<std::unique_ptr<RunStore>, std::string> RunStore::open(const std::
         " state TEXT NOT NULL,"
         " confirmed INTEGER NOT NULL DEFAULT 0,"
         " started_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS revoked_agents (agent_id TEXT PRIMARY KEY)",
     };
     for (const char* statement : schema) {
         if (auto r = conn->execute(statement); !r) {
@@ -324,6 +325,42 @@ std::expected<void, std::string> RunStore::closeAttempt(std::string_view attempt
         }
         return {};
     });
+}
+
+std::expected<void, std::string> RunStore::revokeAgent(std::string_view agentId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return inTransaction(*conn_, [&]() -> std::expected<void, std::string> {
+        const std::string id(agentId);
+        // Unfinished attempts only: a final attempt keeps its state.
+        const char* unfinished =
+            "agent_id = :a AND state NOT IN ('TERMINATED','CANCELLED','START_FAIL','REFUSED','REJECTED','AGENT_REVOKED')";
+        if (auto r = conn_->execute("INSERT OR IGNORE INTO revoked_agents (agent_id) VALUES (:a)", {{"a", id}}); !r) {
+            return std::unexpected(dbFailure("record revocation", r.error()));
+        }
+        // Runs first: they are selected through the attempts, which change in the next statement.
+        if (auto r = conn_->execute(
+                std::string("UPDATE runs SET state = 'AGENT_REVOKED', reason = 'agent revoked' WHERE state = 'DISPATCHED' "
+                            "AND run_id IN (SELECT run_id FROM attempts WHERE ") + unfinished + ")",
+                {{"a", id}});
+            !r) {
+            return std::unexpected(dbFailure("revoke runs", r.error()));
+        }
+        if (auto r = conn_->execute(std::string("UPDATE attempts SET state = 'AGENT_REVOKED' WHERE ") + unfinished,
+                                    {{"a", id}});
+            !r) {
+            return std::unexpected(dbFailure("revoke attempts", r.error()));
+        }
+        return {};
+    });
+}
+
+std::expected<bool, std::string> RunStore::agentRevoked(std::string_view agentId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto rows = conn_->query("SELECT agent_id FROM revoked_agents WHERE agent_id = :a", {{"a", std::string(agentId)}});
+    if (!rows) {
+        return std::unexpected(dbFailure("read revocation", rows.error()));
+    }
+    return !rows->rows.empty();
 }
 
 std::expected<std::string, std::string> RunStore::requestCancel(std::string_view runId) {

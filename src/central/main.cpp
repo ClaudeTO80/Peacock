@@ -668,6 +668,14 @@ bool handleStartReply(peacock::RunStore& runs, const peacock::AttemptRecord& att
  *          agent (404 on cancel) is closed here, because the agent will send no event for it.
  */
 void dispatchRound(peacock::RunStore& runs, const peacock::AgentClient& client, const std::string& agentId) {
+    const auto revoked = runs.agentRevoked(agentId);
+    if (!revoked) {
+        std::fprintf(stderr, "dispatch: cannot read the revocations: %s\n", revoked.error().c_str());
+        return;
+    }
+    if (*revoked) {
+        return;  // a revoked agent receives nothing more; its runs are already AGENT_REVOKED
+    }
     if (const auto pending = runs.unconfirmed()) {
         for (const peacock::AttemptRecord& attempt : *pending) {
             const auto run = runs.run(attempt.runId);
@@ -861,6 +869,13 @@ int main(int argc, char** argv) {
                 return;
             }
             done = (*trust)->revokeAgent(fields->at("agentId"));
+            if (done) {
+                const auto marked = runs.revokeAgent(fields->at("agentId"));
+                if (!marked) {
+                    sendError(res, 500, "agent revoked, but its runs were not updated: " + marked.error());
+                    return;
+                }
+            }
         } else {
             const auto root = TK4CPP::JSON::parse(req.body);
             if (!root || !root->asObject()) {

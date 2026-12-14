@@ -39,6 +39,7 @@ inline constexpr const char* kTerminated = "TERMINATED";
 inline constexpr const char* kCancelled = "CANCELLED";
 inline constexpr const char* kInfra = "INFRA";
 inline constexpr const char* kRejected = "REJECTED";
+inline constexpr const char* kAgentRevoked = "AGENT_REVOKED";
 }  // namespace run_state
 
 /// A run as stored.
@@ -76,6 +77,7 @@ namespace attempt_state {
 inline constexpr const char* kDispatched = "DISPATCHED";
 inline constexpr const char* kRefused = "REFUSED";
 inline constexpr const char* kRejected = "REJECTED";
+inline constexpr const char* kAgentRevoked = "AGENT_REVOKED";
 }  // namespace attempt_state
 
 /**
@@ -132,6 +134,16 @@ public:
     /** @brief Closes an attempt with a dispatcher-side state (REFUSED, REJECTED) and sets the run's state and reason. */
     [[nodiscard]] std::expected<void, std::string> closeAttempt(std::string_view attemptId, std::string_view state,
                                                                 std::string_view runState, std::string_view reason);
+
+    /**
+     * @brief Records that an agent was revoked: its unfinished attempts and the DISPATCHED runs they serve
+     *        become AGENT_REVOKED, which is final. A QUEUED run stays QUEUED and is not sent to the revoked agent.
+     * @details Idempotent. The attempt may still be running on the agent; the run is not retried elsewhere.
+     */
+    [[nodiscard]] std::expected<void, std::string> revokeAgent(std::string_view agentId);
+
+    /** @brief True if revokeAgent was called for this agent. */
+    [[nodiscard]] std::expected<bool, std::string> agentRevoked(std::string_view agentId);
 
     /**
      * @brief Cancels a QUEUED run at once, or records the request for a DISPATCHED one.

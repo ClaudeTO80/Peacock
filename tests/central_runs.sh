@@ -252,6 +252,29 @@ code=$(central status run-0000000000000000)
 code=$(central cancel "$R1")
 [ "$code" = "1" ] || fail "cancel of a finished run exited $code, expected 1"
 
+# 6. Revocation of the agent: its dispatched run becomes AGENT_REVOKED (final), a queued run stays QUEUED and is
+#    not sent. The job may still run on the revoked agent; the test does not require it to stop.
+code=$(central submit sub-revoke-long long 1)
+[ "$code" = "0" ] || fail "submit sub-revoke-long exited $code"
+RV=$(run_id_of_out)
+wait_run_state "$RV" DISPATCHED 100 || fail "run $RV was not dispatched before the revocation"
+code=$(central submit sub-revoke-queued sleep 1)
+[ "$code" = "0" ] || fail "submit sub-revoke-queued exited $code"
+RW=$(run_id_of_out)
+code=$(curl -s -o "$TMP/revoke.body" -w '%{http_code}' --cacert "$TMP/central.pem" $CERTS \
+    -X POST "$CENTRAL_BASE/revoke" -H 'Content-Type: application/json' \
+    -H 'Authorization: Bearer operator-test-token' -d '{"agentId":"node-a"}')
+[ "$code" = "200" ] || fail "revoke node-a returned $code: $(cat "$TMP/revoke.body" 2>/dev/null)"
+[ "$(run_state "$RV")" = "AGENT_REVOKED" ] || fail "run $RV is $(run_state "$RV") after the revocation, expected AGENT_REVOKED"
+# shellcheck disable=SC2086
+"$DISPATCH" $CENTRAL_CLI status "$RV" 2>/dev/null | grep -q '"state":"AGENT_REVOKED"' \
+    || fail "the attempt of $RV is not AGENT_REVOKED"
+sleep 1
+[ "$(run_state "$RW")" = "QUEUED" ] || fail "queued run $RW is $(run_state "$RW") after the revocation, expected QUEUED"
+[ "$(attempt_count "$RW")" -eq 0 ] || fail "queued run $RW was sent to the revoked agent"
+code=$(central cancel "$RV")
+[ "$code" = "1" ] || fail "cancel of revoked run $RV exited $code, expected 1 (already final)"
+
 if [ "$failures" -ne 0 ]; then
     echo "central_runs: $failures check(s) failed; logs in $TMP" >&2
     KEEP=1
